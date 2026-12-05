@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/k3s-io/kine/pkg/savescum"
 	"github.com/k3s-io/kine/pkg/util"
 	"github.com/sirupsen/logrus"
 	"go.etcd.io/etcd/api/v3/etcdserverpb"
@@ -48,13 +49,16 @@ func (s *KVServerBridge) Watch(ws etcdserverpb.Watch_WatchServer) error {
 		}
 
 		if cr := msg.GetCreateRequest(); cr != nil {
+			savescum.Cov("kine_watch_create")
 			w.Start(ws.Context(), cr)
 		}
 		if cr := msg.GetCancelRequest(); cr != nil {
+			savescum.Cov("kine_watch_cancel")
 			logrus.Tracef("WATCH CANCEL REQ id=%d", cr.WatchId)
 			w.Cancel(cr.WatchId, 0, 0, nil)
 		}
 		if pr := msg.GetProgressRequest(); pr != nil {
+			savescum.Cov("kine_watch_progress_req")
 			w.Progress(ws.Context())
 		}
 	}

@@ -10,6 +10,7 @@ import (
 
 	"github.com/k3s-io/kine/pkg/broadcaster"
 	"github.com/k3s-io/kine/pkg/metrics"
+	"github.com/k3s-io/kine/pkg/savescum"
 	"github.com/k3s-io/kine/pkg/server"
 	"github.com/pkg/errors"
 	"github.com/sirupsen/logrus"
@@ -257,6 +258,7 @@ func (s *SQLLog) compact(compactRev int64, targetCompactRev int64) (int64, int64
 	}
 
 	logrus.Infof("COMPACT compactRev=%d targetCompactRev=%d currentRev=%d", compactRev, targetCompactRev, currentRev)
+	savescum.Cov("kine_sql_compact_run")
 
 	start := time.Now()
 	deletedRows, err := t.Compact(s.ctx, targetCompactRev)
@@ -550,12 +552,14 @@ func (s *SQLLog) poll(result chan interface{}, pollStart int64) {
 					break
 				} else {
 					if err := s.d.Fill(s.ctx, next); err == nil {
+						savescum.Cov("kine_sql_poll_fill_ok")
 						logrus.Tracef("FILL, revision=%d, err=%v", next, err)
 						select {
 						case s.notify <- next:
 						default:
 						}
 					} else {
+						savescum.Cov("kine_sql_poll_fill_err")
 						logrus.Tracef("FILL FAILED, revision=%d, err=%v", next, err)
 					}
 					break

@@ -1,0 +1,86 @@
+name: kine-ha-eval
+
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: kine
+      POSTGRES_PASSWORD: secret
+      POSTGRES_DB: kine
+      POSTGRES_HOST_AUTH_METHOD: trust
+      PGDATA: /var/lib/postgresql/data/pgdata
+    command:
+      - postgres
+      - -c
+      - shared_buffers=32MB
+      - -c
+      - max_connections=80
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U kine -d kine"]
+      interval: 250ms
+      timeout: 2s
+      retries: 60
+
+  kine1:
+    build:
+      context: ..
+      dockerfile: savescum/kine/Dockerfile
+    command:
+      - --listen-address=0.0.0.0:2379
+      - --metrics-bind-address=0
+      - --endpoint=postgres://kine:secret@db:5432/kine?sslmode=disable
+      - --compact-interval=3s
+      - --compact-min-retain=5
+      - --compact-batch-size=25
+      - --watch-progress-notify-interval=1s
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "2379:2379"
+
+  kine2:
+    build:
+      context: ..
+      dockerfile: savescum/kine/Dockerfile
+    command:
+      - --listen-address=0.0.0.0:2379
+      - --metrics-bind-address=0
+      - --endpoint=postgres://kine:secret@db:5432/kine?sslmode=disable
+      - --compact-interval=3s
+      - --compact-min-retain=5
+      - --compact-batch-size=25
+      - --watch-progress-notify-interval=1s
+    depends_on:
+      db:
+        condition: service_healthy
+
+  driver:
+    build:
+      context: ./driver
+      dockerfile: Dockerfile
+    environment:
+      KINE_NODES: "kine1:2379,kine2:2379"
+    depends_on:
+      kine1:
+        condition: service_started
+      kine2:
+        condition: service_started
+    labels:
+      savescum.role: driver
+      savescum.setup_complete: manual
+      savescum.faults.target: "false"
+      savescum.faults.initial_delay_ms: "200"
+      savescum.faults.min_interval_ms: "400"
+      savescum.faults.max_interval_ms: "1400"
+      savescum.faults.restart_delay_ms: "150"
+      savescum.faults.clock_jump_min_ms: "2000"
+      savescum.faults.clock_jump_max_ms: "15000"
+      savescum.faults.power_loss_mode: "mixed"
+      savescum.faults.power_loss_volume_mib: "64"
+      savescum.faults.swarm: "true"
+
+volumes:
+  pgdata: {}
