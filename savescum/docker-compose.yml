@@ -27,6 +27,8 @@ services:
     build:
       context: ..
       dockerfile: savescum/kine/Dockerfile
+    environment:
+      GORACE: "halt_on_error=1 exitcode=66"
     command:
       - --listen-address=0.0.0.0:2379
       - --metrics-bind-address=0
@@ -57,6 +59,8 @@ services:
     build:
       context: ..
       dockerfile: savescum/kine/Dockerfile
+    environment:
+      GORACE: "halt_on_error=1 exitcode=66"
     command:
       - --listen-address=0.0.0.0:2379
       - --metrics-bind-address=0
