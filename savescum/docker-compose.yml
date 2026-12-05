@@ -33,7 +33,7 @@ services:
       - --endpoint=postgres://kine:secret@db:5432/kine?sslmode=disable
       - --compact-interval=3s
       - --compact-min-retain=5
-      - --compact-batch-size=25
+      - --compact-batch-size=100
       - --watch-progress-notify-interval=1s
     depends_on:
       db:
@@ -51,7 +51,7 @@ services:
       - --endpoint=postgres://kine:secret@db:5432/kine?sslmode=disable
       - --compact-interval=3s
       - --compact-min-retain=5
-      - --compact-batch-size=25
+      - --compact-batch-size=100
       - --watch-progress-notify-interval=1s
     depends_on:
       db:
