@@ -84,63 +84,66 @@ function unaryCall<T>(
   });
 }
 
-function isExpectedTransientError(err: any): boolean {
-  const code = err?.code;
-  const msg = String(err?.details || err?.message || "").toLowerCase();
+const BASE_TRANSIENT_CODES = [
+  grpc.status.UNAVAILABLE,
+  grpc.status.DEADLINE_EXCEEDED,
+  grpc.status.CANCELLED,
+  grpc.status.ABORTED,
+  grpc.status.RESOURCE_EXHAUSTED,
+];
 
-  // Standard gRPC transport/timeout/cancellation/availability codes under fault injection.
-  if (
-    code === grpc.status.UNAVAILABLE ||
-    code === grpc.status.DEADLINE_EXCEEDED ||
-    code === grpc.status.CANCELLED ||
-    code === grpc.status.ABORTED ||
-    code === grpc.status.RESOURCE_EXHAUSTED
-  ) {
-    return true;
-  }
+const BASE_TRANSIENT_PATTERNS = [
+  "context canceled",
+  "context deadline exceeded",
+  "deadline exceeded",
+  "connection refused",
+  "connection reset",
+  "broken pipe",
+  "eof",
+  "bad connection",
+  "server closed",
+  "transport is closing",
+  "unsupported",
+  "could not serialize access",
+  "deadlock detected",
+  "database system is starting up",
+  "database system is shutting down",
+  "in recovery",
+  "recovery mode",
+  "terminating connection",
+  "canceling statement",
+  "read-only transaction",
+  "duplicate key value",
+  "sql: database is closed",
+  "sql: transaction has already been committed or rolled back",
+  "failed to connect",
+  "conn closed",
+  "connection closed",
+  "unexpected eof",
+  "server closed the connection",
+  "i/o timeout",
+  "no such host",
+  "network is unreachable",
+  "too many clients",
+];
 
-  // Expected etcd/DB transient/retryable error messages during partitions, kills, power loss, compaction.
-  const transientSubstrings = [
-    "context canceled",
-    "context deadline exceeded",
-    "deadline exceeded",
-    "connection refused",
-    "connection reset",
-    "broken pipe",
-    "eof",
-    "bad connection",
-    "server closed",
-    "transport is closing",
-    "compacted",
-    "future revision",
-    "unsupported",
-    "could not serialize access",
-    "deadlock detected",
-    "database system is starting up",
-    "database system is shutting down",
-    "in recovery",
-    "recovery mode",
-    "terminating connection",
-    "canceling statement",
-    "read-only transaction",
-    "duplicate key value",
-    "sql: database is closed",
-    "sql: transaction has already been committed or rolled back",
-    "failed to connect",
-    "conn closed",
-    "connection closed",
-    "unexpected eof",
-    "server closed the connection",
-    "i/o timeout",
-    "no such host",
-    "network is unreachable",
-    "too many clients",
-  ];
-  return transientSubstrings.some((sub) => msg.includes(sub));
-}
-
-function checkRpcError(op: string, nodeAddr: string, err: any): void {
-  if (isExpectedTransientError(err)) {
+function checkRpcError(
+  op: string,
+  nodeAddr: string,
+  err: any,
+  opts: { allowRevisionErrors?: boolean } = {}
+): void {
+  const isTransient = sdk.isScopedTransientError(err, {
+    baseCodes: BASE_TRANSIENT_CODES,
+    basePatterns: BASE_TRANSIENT_PATTERNS,
+    scoped: [
+      {
+        when: Boolean(opts.allowRevisionErrors),
+        patterns: ["compacted", "future revision"],
+      },
+    ],
+  });
+  if (isTransient) {
     return;
   }
   const msg = String(err?.details || err?.message || "unknown_error").slice(0, 240);
@@ -153,9 +156,9 @@ function checkRpcError(op: string, nodeAddr: string, err: any): void {
   });
 }
 
-// Global revision tracking across HA nodes
 let maxCommittedRev = 0;
 let earliestObservedRev = 0;
+let lastCompactRev = 0;
 
 function noteRevision(rev: number, isWrite: boolean): void {
   if (rev <= 0) return;
@@ -219,7 +222,6 @@ function checkKvMetadata(op: string, nodeAddr: string, kv: any, headerRev: numbe
   }
 }
 
-// Owned key state machine (per worker, zero interference from other workers)
 type KeyState = "absent" | "present" | "deleted" | "uncertain";
 
 interface OwnedKey {
@@ -232,7 +234,6 @@ interface OwnedKey {
   hasLease: boolean;
 }
 
-const NAMESPACES = ["/registry/pods/default/", "/registry/pods/app_1/", "/registry/pods/app-2/"];
 const SHARED_KEYS = [
   "/registry/shared/lock-a",
   "/registry/shared/lock-b",
@@ -240,7 +241,6 @@ const SHARED_KEYS = [
   "/registry/shared/counter-2",
 ];
 
-// Build standard etcd v3 Txn requests (matching Kubernetes storage/etcd3 patterns)
 function buildCreateTxn(key: string, value: string, lease = 0): Record<string, unknown> {
   return {
     compare: [
@@ -368,7 +368,6 @@ sdk.setupComplete();
 await sdk.flush();
 console.log("driver: setup_complete sent, starting etcd v3 conformance & fault workload");
 
-// Swarm feature selection per run so exploration varies active API surfaces
 const features = sdk.swarmFeatures(
   [
     "owned_crud",
@@ -378,11 +377,26 @@ const features = sdk.swarmFeatures(
     "historical_reads",
     "watch_stream",
     "watch_progress",
+    "watch_liveness",
     "leases",
     "compaction",
   ],
   { minActive: 4, defaultProbability: 0.8 }
 );
+
+// Generate run-scoped namespace prefixes using @savescum/sdk near-collision key-path generator
+const namespaceSet = new Set<string>(["/registry/pods/default/"]);
+for (let i = 0; i < 6; i++) {
+  const nsPath = sdk.drawKeyPath({
+    prefix: "/registry/pods",
+    segments: ["app-1", "ns-a", "default"],
+    minDepth: 1,
+    maxDepth: 1,
+    allowMetacharacters: true,
+  });
+  namespaceSet.add(nsPath.endsWith("/") ? nsPath : `${nsPath}/`);
+}
+const NAMESPACES = [...namespaceSet];
 
 function pickNode(): NodeClients {
   return sdk.drawChoice(nodes);
@@ -394,11 +408,9 @@ function nextValue(tag: string): string {
   return `${tag}-v${valSeq}-${sdk.randomU32().toString(16)}`;
 }
 
-// Worker loop: exercises owned keys (strict state machine) + shared contention + list/pagination/compact
 async function kvWorker(workerId: number): Promise<void> {
   const ownedKeys: OwnedKey[] = [];
-  for (let i = 0; i < NAMESPACES.length; i++) {
-    const ns = NAMESPACES[i];
+  for (const ns of NAMESPACES) {
     for (let j = 0; j < 2; j++) {
       ownedKeys.push({
         key: `${ns}w${workerId}-k${j}`,
@@ -412,7 +424,6 @@ async function kvWorker(workerId: number): Promise<void> {
     }
   }
 
-  // Slight stagger across workers
   await sleep(workerId * 30);
 
   while (true) {
@@ -488,7 +499,6 @@ async function kvWorker(workerId: number): Promise<void> {
         entry.hasLease = leaseId > 0;
         sdk.reachable("create_succeeded");
 
-        // Immediate read-after-write verification (possibly on the OTHER HA node)
         if (!entry.hasLease) {
           const readNode = pickNode();
           const gres = await unaryCall<any>(readNode.kv, "Range", { key: Buffer.from(entry.key) });
@@ -522,6 +532,33 @@ async function kvWorker(workerId: number): Promise<void> {
         sdk.reachable("create_rejected_exists");
       }
     } else if (action === "owned_get") {
+      // Occasionally issue an exact single-key GET on a generated path (including trailing '/')
+      if (sdk.drawBool(0.15)) {
+        const probePath = sdk.drawKeyPath({
+          prefix: "/registry/pods",
+          segments: ["app-1", "ns-a", "default"],
+          minDepth: 1,
+          maxDepth: 2,
+          allowTrailingSlash: true,
+        });
+        const pres = await unaryCall<any>(node.kv, "Range", { key: Buffer.from(probePath) });
+        if (!pres.ok) {
+          checkRpcError("RangeGetPathProbe", node.addr, pres.err);
+          continue;
+        }
+        const prev = checkHeaderRevision("RangeGetPathProbe", node.addr, pres.resp?.header);
+        for (const kv of pres.resp?.kvs ?? []) {
+          checkKvMetadata("RangeGetPathProbe", node.addr, kv, prev);
+          const gotKey = bufToStr(kv.key);
+          sdk.always("range_get_exact_key", gotKey === probePath, {
+            requested: probePath,
+            got: gotKey,
+            node: node.addr,
+          });
+        }
+        continue;
+      }
+
       const entry = sdk.drawChoice(ownedKeys);
       const keysOnly = sdk.drawBool(0.25);
       const countOnly = !keysOnly && sdk.drawBool(0.15);
@@ -630,7 +667,6 @@ async function kvWorker(workerId: number): Promise<void> {
         entry.hasLease = false;
         sdk.reachable("update_succeeded");
       } else {
-        // Failed CAS on a non-leased owned key with matching modRev should not happen
         if (!entry.hasLease) {
           const failRange = res.resp?.responses?.[0]?.response_range;
           sdk.always("owned_cas_update_succeeds_when_current", false, {
@@ -650,6 +686,7 @@ async function kvWorker(workerId: number): Promise<void> {
       }
       const useCas = entry.modRev > 0 && sdk.drawBool(0.65);
       const wasPresent = entry.state === "present" && !entry.hasLease;
+      const wasDeleted = entry.state === "deleted";
       const revBefore = maxCommittedRev;
       const req = useCas
         ? buildCasDeleteTxn(entry.key, entry.modRev)
@@ -663,6 +700,14 @@ async function kvWorker(workerId: number): Promise<void> {
       const rev = checkHeaderRevision("TxnDelete", node.addr, res.resp?.header, revBefore);
       if (res.resp?.succeeded) {
         noteRevision(rev, true);
+        if (wasDeleted && useCas) {
+          sdk.always("cas_delete_rejects_already_deleted_key", false, {
+            key: entry.key,
+            attemptedModRev: entry.modRev,
+            headerRev: rev,
+            node: node.addr,
+          });
+        }
         const delResp = res.resp?.responses?.find((r: any) => r?.response_delete_range)
           ?.response_delete_range;
         if (wasPresent && delResp) {
@@ -674,7 +719,6 @@ async function kvWorker(workerId: number): Promise<void> {
             headerRev: rev,
           });
         }
-        // Keep both pre-delete modRev and delete rev as known historical revisions for stale-CAS checks
         entry.staleRev = entry.modRev;
         entry.modRev = rev;
         entry.state = "deleted";
@@ -682,7 +726,8 @@ async function kvWorker(workerId: number): Promise<void> {
         entry.hasLease = false;
         sdk.reachable("delete_succeeded");
       } else {
-        if (entry.state === "deleted") {
+        if (wasDeleted && useCas) {
+          sdk.always("cas_delete_rejects_already_deleted_key", true);
           const failRange = res.resp?.responses?.[0]?.response_range;
           const failKvs = failRange?.kvs ?? [];
           sdk.always("failed_delete_on_deleted_key_has_no_kv", failKvs.length === 0, {
@@ -693,7 +738,6 @@ async function kvWorker(workerId: number): Promise<void> {
         }
       }
     } else if (action === "owned_stale_cas") {
-      // Standard CAS safety check: attempt an Update with an outdated or deleted key's revision
       const entry = sdk.drawChoice(ownedKeys);
       if (entry.state === "uncertain") {
         continue;
@@ -737,7 +781,6 @@ async function kvWorker(workerId: number): Promise<void> {
         sdk.reachable("stale_cas_rejected");
       }
     } else if (action === "shared_txn") {
-      // Multi-worker contention on shared hot keys across both kine nodes
       const key = sdk.drawChoice(SHARED_KEYS);
       const gres = await unaryCall<any>(node.kv, "Range", { key: Buffer.from(key) });
       if (!gres.ok) {
@@ -798,7 +841,8 @@ async function kvWorker(workerId: number): Promise<void> {
         count_only: countOnly,
       });
       if (!res.ok) {
-        checkRpcError("RangePrefixList", node.addr, res.err);
+        // revision=0 list must NOT return ErrCompacted or ErrFutureRev
+        checkRpcError("RangePrefixList", node.addr, res.err, { allowRevisionErrors: false });
         continue;
       }
       const rev = checkHeaderRevision("RangePrefixList", node.addr, res.resp?.header, revBefore);
@@ -843,7 +887,7 @@ async function kvWorker(workerId: number): Promise<void> {
         limit: String(limit),
       });
       if (!page1.ok) {
-        checkRpcError("PaginatedListPage1", node.addr, page1.err);
+        checkRpcError("PaginatedListPage1", node.addr, page1.err, { allowRevisionErrors: false });
         continue;
       }
       const p1Rev = checkHeaderRevision("PaginatedListPage1", node.addr, page1.resp?.header, revBefore);
@@ -864,7 +908,29 @@ async function kvWorker(workerId: number): Promise<void> {
 
       if (page1.resp?.more && lastKey.length > 0) {
         sdk.reachable("paginated_list_more");
-        // Follow remaining pages pinned to page 1's revision (standard Kubernetes pager behavior)
+        // Standard inclusive continuation token probe (no trailing \x00 must include lastKey)
+        if (sdk.drawBool(0.2)) {
+          const incRes = await unaryCall<any>(node.kv, "Range", {
+            key: Buffer.from(lastKey),
+            range_end: prefixRangeEnd(prefix),
+            limit: String(limit),
+            revision: String(p1Rev),
+          });
+          if (incRes.ok) {
+            const incKeys = (incRes.resp?.kvs ?? []).map((kv: any) => bufToStr(kv.key));
+            sdk.always("range_inclusive_start_key", incKeys[0] === lastKey, {
+              startKey: lastKey,
+              firstReturned: incKeys[0] ?? "",
+              pinnedRev: p1Rev,
+              node: node.addr,
+            });
+          } else {
+            checkRpcError("PaginatedListInclusive", node.addr, incRes.err, {
+              allowRevisionErrors: true,
+            });
+          }
+        }
+
         let cursor = lastKey + "\x00";
         let completedPagination = false;
         for (let pageIdx = 2; pageIdx <= 12; pageIdx++) {
@@ -875,7 +941,9 @@ async function kvWorker(workerId: number): Promise<void> {
             revision: String(p1Rev),
           });
           if (!nextRes.ok) {
-            checkRpcError("PaginatedListNext", node.addr, nextRes.err);
+            checkRpcError("PaginatedListNext", node.addr, nextRes.err, {
+              allowRevisionErrors: true,
+            });
             break;
           }
           const nextKvs = nextRes.resp?.kvs ?? [];
@@ -907,7 +975,6 @@ async function kvWorker(workerId: number): Promise<void> {
           cursor = lastKey + "\x00";
         }
 
-        // Cross-check: if all pages completed cleanly, every non-leased owned key present BEFORE page1 must be in seen
         if (completedPagination) {
           for (const owned of ownedKeys) {
             if (
@@ -944,11 +1011,10 @@ async function kvWorker(workerId: number): Promise<void> {
         revision: String(histRev),
       });
       if (!res.ok) {
-        checkRpcError("HistoricalRange", node.addr, res.err);
+        checkRpcError("HistoricalRange", node.addr, res.err, { allowRevisionErrors: true });
         continue;
       }
       const hdrRev = checkHeaderRevision("HistoricalRange", node.addr, res.resp?.header);
-      // etcd v3 contract: RangeResponse.header.revision is the current store revision, not the requested historical revision
       sdk.alwaysGte("historical_range_header_is_current_rev", hdrRev, revBefore, {
         requestedRev: histRev,
         headerRev: hdrRev,
@@ -974,10 +1040,13 @@ async function kvWorker(workerId: number): Promise<void> {
         physical: false,
       });
       if (!res.ok) {
-        checkRpcError("Compact", node.addr, res.err);
+        checkRpcError("Compact", node.addr, res.err, { allowRevisionErrors: true });
         continue;
       }
       checkHeaderRevision("Compact", node.addr, res.resp?.header);
+      if (targetRev > lastCompactRev) {
+        lastCompactRev = targetRev;
+      }
       sdk.reachable("compact_ok");
     }
 
@@ -985,7 +1054,6 @@ async function kvWorker(workerId: number): Promise<void> {
   }
 }
 
-// Watch worker: maintains active watch streams across kine nodes, checks monotonicity & progress barriers
 async function watchWorker(watcherIdx: number): Promise<void> {
   if (!features.watch_stream) {
     return;
@@ -994,18 +1062,28 @@ async function watchWorker(watcherIdx: number): Promise<void> {
 
   while (true) {
     const node = pickNode();
-    const prefix = sdk.drawChoice(["/registry/pods/", "/registry/shared/", ...NAMESPACES]);
-    const startRev =
-      maxCommittedRev > 2 && sdk.drawBool(0.6)
-        ? Math.max(1, maxCommittedRev - sdk.drawInt(0, 5))
+    const isQuietLivenessProbe = features.watch_liveness && sdk.drawBool(0.2);
+    const prefix = isQuietLivenessProbe
+      ? `/registry/quiet/w${watcherIdx}/`
+      : sdk.drawChoice(["/registry/pods/", "/registry/shared/", ...NAMESPACES]);
+    const startRev = isQuietLivenessProbe
+      ? Math.max(1, maxCommittedRev + 1)
+      : maxCommittedRev > 2 && sdk.drawBool(0.6)
+        ? sdk.drawBoundaryInt(Math.max(1, maxCommittedRev - 5), maxCommittedRev, {
+            outOfRangeValues: [-1, -5],
+            outOfRangeProbability: 0.15,
+          })
         : 0;
-    const progressNotify = features.watch_progress && sdk.drawBool(0.8);
+    const progressNotify = isQuietLivenessProbe || (features.watch_progress && sdk.drawBool(0.8));
     const prevKv = sdk.drawBool(0.7);
 
     let activeWatchId: number | null = null;
     let maxEventRev = 0;
     let maxProgressRev = 0;
+    let progressCount = 0;
     let closed = false;
+    let streamErrored = false;
+    const cancelledIds = new Set<number>();
 
     const stream = node.watch.Watch();
     const donePromise = new Promise<void>((resolve) => {
@@ -1024,9 +1102,29 @@ async function watchWorker(watcherIdx: number): Promise<void> {
         const events = resp?.events ?? [];
 
         if (created) {
+          if (startRev < 0) {
+            sdk.always("watch_rejects_negative_start_revision", canceled, {
+              startRev,
+              watchId: wId,
+              canceled,
+              cancelReason: String(resp?.cancel_reason ?? ""),
+              node: node.addr,
+            });
+          }
           activeWatchId = wId;
           sdk.reachable("watch_created");
-          // Created ack should carry a valid watch_id and positive header revision if revision > 0
+          if (canceled) {
+            finish();
+          }
+          return;
+        }
+
+        if (canceled && cancelledIds.has(wId)) {
+          sdk.always("watch_no_response_for_unknown_or_cancelled_id", false, {
+            watchId: wId,
+            cancelReason: String(resp?.cancel_reason ?? ""),
+            node: node.addr,
+          });
           return;
         }
 
@@ -1041,13 +1139,14 @@ async function watchWorker(watcherIdx: number): Promise<void> {
         }
 
         if (canceled) {
+          cancelledIds.add(wId);
           sdk.reachable("watch_canceled");
           finish();
           return;
         }
 
         if (events.length === 0) {
-          // Progress notification
+          progressCount += 1;
           sdk.reachable("watch_progress_received");
           sdk.always("watch_progress_revision_positive", hdrRev > 0, {
             watchId: wId,
@@ -1060,7 +1159,6 @@ async function watchWorker(watcherIdx: number): Promise<void> {
           return;
         }
 
-        // Event batch
         sdk.reachable("watch_events_received");
         sdk.always("watch_event_header_revision_positive", hdrRev > 0, {
           watchId: wId,
@@ -1118,7 +1216,10 @@ async function watchWorker(watcherIdx: number): Promise<void> {
         }
       });
 
-      stream.on("error", () => finish());
+      stream.on("error", () => {
+        streamErrored = true;
+        finish();
+      });
       stream.on("end", () => finish());
       stream.on("close", () => finish());
     });
@@ -1137,25 +1238,39 @@ async function watchWorker(watcherIdx: number): Promise<void> {
       closed = true;
     }
 
-    // Keep watch alive for a short random window, sending occasional progress requests then cancelling
-    const lifetimeMs = sdk.drawInt(600, 2200);
-    const stepMs = 250;
-    let elapsed = 0;
-    while (!closed && elapsed < lifetimeMs) {
-      await sleep(stepMs);
-      elapsed += stepMs;
-      if (!closed && progressNotify && sdk.drawBool(0.5)) {
-        try {
-          stream.write({ progress_request: {} });
-        } catch {
-          break;
+    if (isQuietLivenessProbe && !closed) {
+      // Bounded liveness: an idle watch with progress_notify must emit a progress response within 1.8s
+      await sdk.eventuallyWithin(
+        "watch_idle_progress_liveness",
+        1800,
+        () => closed || streamErrored || progressCount > 0,
+        { pollIntervalMs: 50, detail: { prefix, startRev, node: node.addr } }
+      );
+    } else {
+      const lifetimeMs = sdk.drawInt(600, 2200);
+      const stepMs = 250;
+      let elapsed = 0;
+      while (!closed && elapsed < lifetimeMs) {
+        await sleep(stepMs);
+        elapsed += stepMs;
+        if (!closed && progressNotify && sdk.drawBool(0.5)) {
+          try {
+            stream.write({ progress_request: {} });
+          } catch {
+            break;
+          }
         }
       }
     }
 
-    if (!closed && activeWatchId !== null && sdk.drawBool(0.7)) {
+    if (!closed && activeWatchId !== null && sdk.drawBool(0.75)) {
       try {
         stream.write({ cancel_request: { watch_id: String(activeWatchId) } });
+        // Occasionally test cancel idempotency with an unknown/duplicate watch ID
+        if (sdk.drawBool(0.35)) {
+          await sleep(20);
+          stream.write({ cancel_request: { watch_id: String(activeWatchId + 9999) } });
+        }
       } catch {
         // ignore
       }

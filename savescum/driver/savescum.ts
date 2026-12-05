@@ -58,6 +58,38 @@ export interface DrawArrayOptions {
   maxLength?: number;
 }
 
+export interface DrawBoundaryIntOptions {
+  outOfRangeValues?: readonly number[];
+  outOfRangeProbability?: number;
+}
+
+export interface DrawKeyPathOptions {
+  prefix?: string;
+  segments?: readonly string[];
+  minDepth?: number;
+  maxDepth?: number;
+  allowTrailingSlash?: boolean;
+  allowTrailingNull?: boolean;
+  allowMetacharacters?: boolean;
+}
+
+export interface EventuallyWithinOptions {
+  pollIntervalMs?: number;
+  detail?: AssertionDetail;
+}
+
+export interface ScopedErrorRule {
+  when: boolean;
+  patterns: readonly string[];
+  codes?: readonly (number | string)[];
+}
+
+export interface ScopedErrorOptions {
+  basePatterns?: readonly string[];
+  baseCodes?: readonly (number | string)[];
+  scoped?: readonly ScopedErrorRule[];
+}
+
 export interface SwarmFeaturesOptions {
   minActive?: number;
   defaultProbability?: number;
@@ -175,14 +207,23 @@ export interface SavescumSdk {
   randomChoice<T>(items: readonly T[]): T;
   drawBool(trueProbability?: number): boolean;
   drawInt(min: number, max: number): number;
+  drawBoundaryInt(min: number, max: number, options?: DrawBoundaryIntOptions): number;
   drawFloat(options?: DrawFloatOptions): number;
   drawAmount(options?: DrawAmountOptions & { allowStrings?: false }): number;
   drawAmount(options: DrawAmountOptions & { allowStrings: true }): number | string;
   drawAmount(options?: DrawAmountOptions): number | string;
   drawString(options?: DrawStringOptions): string;
+  drawKeyPath(options?: DrawKeyPathOptions): string;
   drawChoice<T>(items: readonly T[]): T;
   drawWeighted<T>(entries: ReadonlyArray<readonly [weight: number, value: T]>): T;
   drawArray<T>(drawItem: () => T, options?: DrawArrayOptions): T[];
+  eventuallyWithin(
+    id: string,
+    timeoutMs: number,
+    probe: () => boolean | Promise<boolean>,
+    options?: EventuallyWithinOptions
+  ): Promise<boolean>;
+  isScopedTransientError(err: unknown, options: ScopedErrorOptions): boolean;
   swarmProfile(featureCount: number, minActive?: number): boolean[];
   swarmFeatures<T extends string>(
     features: readonly T[],
@@ -861,16 +902,66 @@ function buildIntEdgeTable(min: number, max: number): number[] {
   return out;
 }
 
+const DEFAULT_KEY_PATH_SEGMENTS: readonly string[] = [
+  "a",
+  "b",
+  "app-1",
+  "app_1",
+  "ns-a",
+  "ns_a",
+  "item%1",
+  "itemx1",
+  "k0",
+  "k1",
+];
+
+const SIMPLE_KEY_PATH_SEGMENTS: readonly string[] = ["a", "b", "app-1", "k0", "k1"];
+
+function buildKeyPathSegmentPool(
+  segments: readonly string[] | undefined,
+  allowMetacharacters: boolean
+): string[] {
+  if (!segments || segments.length === 0) {
+    return [...(allowMetacharacters ? DEFAULT_KEY_PATH_SEGMENTS : SIMPLE_KEY_PATH_SEGMENTS)];
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  const pushUnique = (seg: string): void => {
+    if (seg.length > 0 && !seen.has(seg)) {
+      seen.add(seg);
+      out.push(seg);
+    }
+  };
+  for (const seg of segments) {
+    pushUnique(seg);
+  }
+  if (allowMetacharacters) {
+    for (const seg of segments) {
+      if (seg.includes("-")) {
+        pushUnique(seg.replaceAll("-", "_"));
+      } else if (seg.includes("_")) {
+        pushUnique(seg.replaceAll("_", "-"));
+      }
+      if (seg.length >= 2) {
+        pushUnique(`${seg.slice(0, 1)}%${seg.slice(1)}`);
+      }
+    }
+  }
+  return out.length > 0 ? out : ["a"];
+}
+
 interface ChoiceGenerators {
   randomInt(maxExclusive: number): number;
   randomChoice<T>(items: readonly T[]): T;
   drawBool(trueProbability?: number): boolean;
   drawInt(min: number, max: number): number;
+  drawBoundaryInt(min: number, max: number, options?: DrawBoundaryIntOptions): number;
   drawFloat(options?: DrawFloatOptions): number;
   drawAmount(options?: DrawAmountOptions & { allowStrings?: false }): number;
   drawAmount(options: DrawAmountOptions & { allowStrings: true }): number | string;
   drawAmount(options?: DrawAmountOptions): number | string;
   drawString(options?: DrawStringOptions): string;
+  drawKeyPath(options?: DrawKeyPathOptions): string;
   drawChoice<T>(items: readonly T[]): T;
   drawWeighted<T>(entries: ReadonlyArray<readonly [weight: number, value: T]>): T;
   drawArray<T>(drawItem: () => T, options?: DrawArrayOptions): T[];
@@ -1214,14 +1305,69 @@ function createChoiceGenerators(randomU32: () => number): ChoiceGenerators {
     return mask;
   }
 
+  function drawBoundaryInt(
+    min: number,
+    max: number,
+    options: DrawBoundaryIntOptions = {}
+  ): number {
+    const lo = Math.trunc(min);
+    const hi = Math.trunc(max);
+    if (!Number.isSafeInteger(lo) || !Number.isSafeInteger(hi) || lo > hi) {
+      throw new RangeError(
+        `drawBoundaryInt requires safe integer bounds with min <= max, got [${min}, ${max}]`
+      );
+    }
+    const prob = Math.max(0, Math.min(1, options.outOfRangeProbability ?? 0.15));
+    const defaults = [-1, 0, lo - 1, hi + 1].filter((v) => Number.isSafeInteger(v));
+    const rawProbes = options.outOfRangeValues ?? defaults;
+    const probes: number[] = [];
+    const seen = new Set<number>();
+    for (const v of rawProbes) {
+      const iv = Math.trunc(v);
+      if (Number.isSafeInteger(iv) && !seen.has(iv)) {
+        seen.add(iv);
+        probes.push(iv);
+      }
+    }
+    if (prob > 0 && probes.length > 0 && drawBool(prob)) {
+      return drawChoice(probes);
+    }
+    return drawInt(lo, hi);
+  }
+
+  function drawKeyPath(options: DrawKeyPathOptions = {}): string {
+    const rawPrefix = options.prefix ?? "/";
+    const normalizedPrefix = rawPrefix.endsWith("/") ? rawPrefix : `${rawPrefix}/`;
+    const minDepth = Math.max(1, Math.trunc(options.minDepth ?? 1));
+    const maxDepth = Math.max(minDepth, Math.trunc(options.maxDepth ?? 2));
+    const allowMetacharacters = options.allowMetacharacters ?? true;
+    const pool = buildKeyPathSegmentPool(options.segments, allowMetacharacters);
+
+    const depth = drawInt(minDepth, maxDepth);
+    const parts: string[] = [];
+    for (let i = 0; i < depth; i++) {
+      parts.push(drawChoice(pool));
+    }
+    let out = `${normalizedPrefix}${parts.join("/")}`;
+    if (options.allowTrailingSlash && drawBool(0.15)) {
+      out += "/";
+    }
+    if (options.allowTrailingNull && drawBool(0.12)) {
+      out += "\u0000";
+    }
+    return out;
+  }
+
   return {
     randomInt,
     randomChoice,
     drawBool,
     drawInt,
+    drawBoundaryInt,
     drawFloat,
     drawAmount,
     drawString,
+    drawKeyPath,
     drawChoice,
     drawWeighted,
     drawArray,
@@ -1909,6 +2055,70 @@ export function createSdk(options: SdkOptions = {}): SavescumSdk {
     return result;
   }
 
+  function isScopedTransientError(err: unknown, options: ScopedErrorOptions): boolean {
+    const obj = typeof err === "object" && err !== null ? (err as Record<string, unknown>) : null;
+    const code = obj?.code;
+    const rawMsg =
+      (typeof obj?.details === "string" && obj.details) ||
+      (typeof obj?.message === "string" && obj.message) ||
+      String(err ?? "");
+    const lowerMsg = rawMsg.toLowerCase();
+
+    if (code !== undefined && options.baseCodes && options.baseCodes.includes(code as number | string)) {
+      return true;
+    }
+    if (options.basePatterns && options.basePatterns.some((p) => lowerMsg.includes(p.toLowerCase()))) {
+      return true;
+    }
+    if (options.scoped) {
+      for (const rule of options.scoped) {
+        if (!rule.when) {
+          continue;
+        }
+        if (code !== undefined && rule.codes && rule.codes.includes(code as number | string)) {
+          return true;
+        }
+        if (rule.patterns.some((p) => lowerMsg.includes(p.toLowerCase()))) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  async function eventuallyWithin(
+    id: string,
+    timeoutMs: number,
+    probe: () => boolean | Promise<boolean>,
+    options: EventuallyWithinOptions = {}
+  ): Promise<boolean> {
+    const budgetMs = Math.max(0, Math.trunc(timeoutMs));
+    const pollMs = Math.max(1, Math.trunc(options.pollIntervalMs ?? 25));
+    const startedAt = Date.now();
+    let attempts = 0;
+
+    while (true) {
+      attempts += 1;
+      if (await probe()) {
+        always(id, true);
+        return true;
+      }
+      const elapsedMs = Date.now() - startedAt;
+      if (elapsedMs >= budgetMs) {
+        const failureDetail: Record<string, unknown> =
+          typeof options.detail === "object" && options.detail !== null
+            ? { ...options.detail, timeoutMs: budgetMs, elapsedMs, attempts }
+            : typeof options.detail === "string" && options.detail.length > 0
+              ? { message: options.detail, timeoutMs: budgetMs, elapsedMs, attempts }
+              : { timeoutMs: budgetMs, elapsedMs, attempts };
+        always(id, false, failureDetail);
+        return false;
+      }
+      const remaining = budgetMs - elapsedMs;
+      await new Promise<void>((resolve) => setTimeout(resolve, Math.min(pollMs, remaining)));
+    }
+  }
+
   const sdkInstance: SavescumSdk = {
     isActive: transport.isActive,
     flush: transport.flush,
@@ -1918,12 +2128,16 @@ export function createSdk(options: SdkOptions = {}): SavescumSdk {
     randomChoice: choices.randomChoice,
     drawBool: choices.drawBool,
     drawInt: choices.drawInt,
+    drawBoundaryInt: choices.drawBoundaryInt,
     drawFloat: choices.drawFloat,
     drawAmount: choices.drawAmount,
     drawString: choices.drawString,
+    drawKeyPath: choices.drawKeyPath,
     drawChoice: choices.drawChoice,
     drawWeighted: choices.drawWeighted,
     drawArray: choices.drawArray,
+    eventuallyWithin,
+    isScopedTransientError,
     swarmProfile,
     swarmFeatures,
     reportSwarmFeatures,
@@ -1983,6 +2197,14 @@ export function drawInt(min: number, max: number): number {
   return defaultSdk.drawInt(min, max);
 }
 
+export function drawBoundaryInt(
+  min: number,
+  max: number,
+  options?: DrawBoundaryIntOptions
+): number {
+  return defaultSdk.drawBoundaryInt(min, max, options);
+}
+
 export function drawFloat(options?: DrawFloatOptions): number {
   return defaultSdk.drawFloat(options);
 }
@@ -1997,6 +2219,10 @@ export function drawString(options?: DrawStringOptions): string {
   return defaultSdk.drawString(options);
 }
 
+export function drawKeyPath(options?: DrawKeyPathOptions): string {
+  return defaultSdk.drawKeyPath(options);
+}
+
 export function drawChoice<T>(items: readonly T[]): T {
   return defaultSdk.drawChoice(items);
 }
@@ -2007,6 +2233,19 @@ export function drawWeighted<T>(entries: ReadonlyArray<readonly [weight: number,
 
 export function drawArray<T>(drawItem: () => T, options?: DrawArrayOptions): T[] {
   return defaultSdk.drawArray(drawItem, options);
+}
+
+export async function eventuallyWithin(
+  id: string,
+  timeoutMs: number,
+  probe: () => boolean | Promise<boolean>,
+  options?: EventuallyWithinOptions
+): Promise<boolean> {
+  return defaultSdk.eventuallyWithin(id, timeoutMs, probe, options);
+}
+
+export function isScopedTransientError(err: unknown, options: ScopedErrorOptions): boolean {
+  return defaultSdk.isScopedTransientError(err, options);
 }
 
 export function swarmProfile(featureCount: number, minActive?: number): boolean[] {
