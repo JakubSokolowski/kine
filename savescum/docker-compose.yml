@@ -45,6 +45,13 @@ services:
       retries: 50
     ports:
       - "2379:2379"
+    labels:
+      savescum.faults.assert_graceful_shutdown: "true"
+      savescum.resources: "true"
+      savescum.resources.interval_ms: "250"
+      savescum.resources.max_fd_growth: "48"
+      savescum.resources.max_thread_growth: "48"
+      savescum.resources.max_rss_growth_mib: "96"
 
   kine2:
     build:
@@ -63,6 +70,13 @@ services:
         condition: service_healthy
       kine1:
         condition: service_healthy
+    labels:
+      savescum.faults.assert_graceful_shutdown: "true"
+      savescum.resources: "true"
+      savescum.resources.interval_ms: "250"
+      savescum.resources.max_fd_growth: "48"
+      savescum.resources.max_thread_growth: "48"
+      savescum.resources.max_rss_growth_mib: "96"
 
   driver:
     build:
@@ -83,6 +97,7 @@ services:
       savescum.faults.min_interval_ms: "400"
       savescum.faults.max_interval_ms: "1400"
       savescum.faults.restart_delay_ms: "150"
+      savescum.faults.sigterm_grace_ms: "1500"
       savescum.faults.clock_jump_min_ms: "2000"
       savescum.faults.clock_jump_max_ms: "15000"
       savescum.faults.power_loss_mode: "mixed"

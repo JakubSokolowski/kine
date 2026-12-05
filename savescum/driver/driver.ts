@@ -127,6 +127,30 @@ const BASE_TRANSIENT_PATTERNS = [
   "too many clients",
 ];
 
+function classifyRpcSignature(op: string, code: number, msg: string): string {
+  const normalized = msg
+    .toLowerCase()
+    .replace(/0x[0-9a-f]+/g, "hex")
+    .replace(/\b\d+\b/g, "n")
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "")
+    .slice(0, 44);
+  return `code_${code}_${normalized || op.toLowerCase()}`;
+}
+
+function classifyKeyMismatchSignature(requested: string, got: string): string {
+  if (requested.endsWith("/") && got.startsWith(requested)) {
+    return "trailing_slash_prefix";
+  }
+  if (/[%_]/.test(requested)) {
+    return "metachar_match";
+  }
+  if (got.startsWith(requested)) {
+    return "prefix_match";
+  }
+  return "different_key";
+}
+
 function checkRpcError(
   op: string,
   nodeAddr: string,
@@ -148,12 +172,17 @@ function checkRpcError(
   }
   const msg = String(err?.details || err?.message || "unknown_error").slice(0, 240);
   const code = err?.code ?? -1;
-  sdk.always("server_no_internal_error", false, {
-    op,
-    node: nodeAddr,
-    code,
-    error: msg,
-  });
+  sdk.always(
+    "server_no_internal_error",
+    false,
+    {
+      op,
+      node: nodeAddr,
+      code,
+      error: msg,
+    },
+    { signature: classifyRpcSignature(op, code, msg) }
+  );
 }
 
 let maxCommittedRev = 0;
@@ -550,11 +579,18 @@ async function kvWorker(workerId: number): Promise<void> {
         for (const kv of pres.resp?.kvs ?? []) {
           checkKvMetadata("RangeGetPathProbe", node.addr, kv, prev);
           const gotKey = bufToStr(kv.key);
-          sdk.always("range_get_exact_key", gotKey === probePath, {
-            requested: probePath,
-            got: gotKey,
-            node: node.addr,
-          });
+          sdk.always(
+            "range_get_exact_key",
+            gotKey === probePath,
+            {
+              requested: probePath,
+              got: gotKey,
+              node: node.addr,
+            },
+            gotKey === probePath
+              ? undefined
+              : { signature: classifyKeyMismatchSignature(probePath, gotKey) }
+          );
         }
         continue;
       }
@@ -590,10 +626,17 @@ async function kvWorker(workerId: number): Promise<void> {
       if (kvs.length === 1) {
         checkKvMetadata("RangeGet", node.addr, kvs[0], rev);
         const gotKey = bufToStr(kvs[0].key);
-        sdk.always("range_get_exact_key", gotKey === entry.key, {
-          requested: entry.key,
-          got: gotKey,
-        });
+        sdk.always(
+          "range_get_exact_key",
+          gotKey === entry.key,
+          {
+            requested: entry.key,
+            got: gotKey,
+          },
+          gotKey === entry.key
+            ? undefined
+            : { signature: classifyKeyMismatchSignature(entry.key, gotKey) }
+        );
         if (keysOnly) {
           const gotVal = bufToStr(kvs[0].value);
           sdk.always("range_keys_only_empty_value", gotVal.length === 0, {

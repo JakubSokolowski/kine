@@ -3,6 +3,12 @@ import * as fs from "node:fs";
 
 export type AssertionDetail = string | Record<string, unknown>;
 
+export interface AssertionOptions {
+  signature?: string;
+}
+
+export type AssertionOptionInput = AssertionOptions | string;
+
 export interface FetchResponseLike {
   readonly ok: boolean;
   readonly status: number;
@@ -76,6 +82,7 @@ export interface DrawKeyPathOptions {
 export interface EventuallyWithinOptions {
   pollIntervalMs?: number;
   detail?: AssertionDetail;
+  signature?: string;
 }
 
 export interface ScopedErrorRule {
@@ -238,9 +245,26 @@ export interface SavescumSdk {
   prepareWorkload(options?: PrepareWorkloadOptions): Promise<PreparedWorkload>;
   runWorkload<S>(options: RunWorkloadOptions<S>): Promise<void>;
   setupComplete(): void;
-  always(id: string, ok: boolean, detail?: AssertionDetail): void;
-  alwaysLte(id: string, left: number, right: number, detail?: AssertionDetail): void;
-  alwaysGte(id: string, left: number, right: number, detail?: AssertionDetail): void;
+  always(
+    id: string,
+    ok: boolean,
+    detail?: AssertionDetail,
+    options?: AssertionOptionInput
+  ): void;
+  alwaysLte(
+    id: string,
+    left: number,
+    right: number,
+    detail?: AssertionDetail,
+    options?: AssertionOptionInput
+  ): void;
+  alwaysGte(
+    id: string,
+    left: number,
+    right: number,
+    detail?: AssertionDetail,
+    options?: AssertionOptionInput
+  ): void;
   sometimes(id: string, ok: boolean): void;
   reachable(id: string): void;
   explore(id: string, key: string): void;
@@ -252,6 +276,7 @@ export interface SavescumSdk {
 }
 
 const MAX_TOKEN_LENGTH = 120;
+const MAX_SIGNATURE_LENGTH = 64;
 const MAX_DETAIL_LENGTH = 2048;
 const MAX_DETAIL_DEPTH = 6;
 const TRUNCATED_KEY = "_truncated";
@@ -281,6 +306,29 @@ function sanitizeToken(value: string): string {
   }
   const truncated = cleaned.slice(0, MAX_TOKEN_LENGTH).replace(/_+$/g, "");
   return truncated.length > 0 ? truncated : "empty";
+}
+
+function sanitizeSignature(value: string): string | undefined {
+  const cleaned = value
+    .replace(/[^A-Za-z0-9_.:/-]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+  if (cleaned.length === 0) {
+    return undefined;
+  }
+  const truncated = cleaned.slice(0, MAX_SIGNATURE_LENGTH).replace(/_+$/g, "");
+  return truncated.length > 0 ? truncated : undefined;
+}
+
+function formatSignatureSuffix(options: AssertionOptionInput | undefined): string {
+  if (options === undefined || options === null) {
+    return "";
+  }
+  const raw = typeof options === "string" ? options : options.signature;
+  if (typeof raw !== "string") {
+    return "";
+  }
+  const clean = sanitizeSignature(raw);
+  return clean === undefined ? "" : ` sig=${clean}`;
 }
 
 function compareLex(a: string, b: string): number {
@@ -1829,13 +1877,21 @@ export function createSdk(options: SdkOptions = {}): SavescumSdk {
     transport.emitLine("sdk setup_complete", true);
   }
 
-  function always(id: string, ok: boolean, detail?: AssertionDetail): void {
+  function always(
+    id: string,
+    ok: boolean,
+    detail?: AssertionDetail,
+    options?: AssertionOptionInput
+  ): void {
     if (!transport.isActive()) {
       return;
     }
     const cleanId = sanitizeToken(id);
     if (!ok) {
-      transport.emitLine(`sdk always id=${cleanId} ok=false${formatDetailSuffix(detail)}`, true);
+      transport.emitLine(
+        `sdk always id=${cleanId} ok=false${formatSignatureSuffix(options)}${formatDetailSuffix(detail)}`,
+        true
+      );
       return;
     }
     if (!seenAlwaysOk.has(cleanId)) {
@@ -1850,17 +1906,19 @@ export function createSdk(options: SdkOptions = {}): SavescumSdk {
     left: number,
     right: number,
     margins: Map<string, bigint>,
-    detail?: AssertionDetail
+    detail?: AssertionDetail,
+    options?: AssertionOptionInput
   ): void {
     if (!transport.isActive()) {
       return;
     }
     const cleanId = sanitizeToken(id);
+    const sigSuffix = formatSignatureSuffix(options);
     if (!Number.isFinite(left) || !Number.isFinite(right)) {
       const nonFiniteDetail =
         detail === undefined ? `non_finite_left_${left}_right_${right}` : detail;
       transport.emitLine(
-        `sdk always id=${cleanId} ok=false${formatDetailSuffix(nonFiniteDetail)}`,
+        `sdk always id=${cleanId} ok=false${sigSuffix}${formatDetailSuffix(nonFiniteDetail)}`,
         true
       );
       return;
@@ -1874,14 +1932,14 @@ export function createSdk(options: SdkOptions = {}): SavescumSdk {
       const wireViolated = kind === "always_lte" ? lhs > rhs : lhs < rhs;
       if (wireViolated) {
         transport.emitLine(
-          `sdk ${kind} id=${cleanId} left=${lhs} right=${rhs}${formatDetailSuffix(detail)}`,
+          `sdk ${kind} id=${cleanId} left=${lhs} right=${rhs}${sigSuffix}${formatDetailSuffix(detail)}`,
           true
         );
       } else {
         const overflowDetail =
           detail === undefined ? `i64_overflow_left_${rawLhs}_right_${rawRhs}` : detail;
         transport.emitLine(
-          `sdk always id=${cleanId} ok=false${formatDetailSuffix(overflowDetail)}`,
+          `sdk always id=${cleanId} ok=false${sigSuffix}${formatDetailSuffix(overflowDetail)}`,
           true
         );
       }
@@ -1895,12 +1953,24 @@ export function createSdk(options: SdkOptions = {}): SavescumSdk {
     }
   }
 
-  function alwaysLte(id: string, left: number, right: number, detail?: AssertionDetail): void {
-    emitBoundAssertion("always_lte", id, left, right, localLteMargin, detail);
+  function alwaysLte(
+    id: string,
+    left: number,
+    right: number,
+    detail?: AssertionDetail,
+    options?: AssertionOptionInput
+  ): void {
+    emitBoundAssertion("always_lte", id, left, right, localLteMargin, detail, options);
   }
 
-  function alwaysGte(id: string, left: number, right: number, detail?: AssertionDetail): void {
-    emitBoundAssertion("always_gte", id, left, right, localGteMargin, detail);
+  function alwaysGte(
+    id: string,
+    left: number,
+    right: number,
+    detail?: AssertionDetail,
+    options?: AssertionOptionInput
+  ): void {
+    emitBoundAssertion("always_gte", id, left, right, localGteMargin, detail, options);
   }
 
   function sometimes(id: string, ok: boolean): void {
@@ -2111,7 +2181,12 @@ export function createSdk(options: SdkOptions = {}): SavescumSdk {
             : typeof options.detail === "string" && options.detail.length > 0
               ? { message: options.detail, timeoutMs: budgetMs, elapsedMs, attempts }
               : { timeoutMs: budgetMs, elapsedMs, attempts };
-        always(id, false, failureDetail);
+        always(
+          id,
+          false,
+          failureDetail,
+          options.signature !== undefined ? { signature: options.signature } : undefined
+        );
         return false;
       }
       const remaining = budgetMs - elapsedMs;
@@ -2283,26 +2358,33 @@ export function setupComplete(): void {
   defaultSdk.setupComplete();
 }
 
-export function always(id: string, ok: boolean, detail?: AssertionDetail): void {
-  defaultSdk.always(id, ok, detail);
+export function always(
+  id: string,
+  ok: boolean,
+  detail?: AssertionDetail,
+  options?: AssertionOptionInput
+): void {
+  defaultSdk.always(id, ok, detail, options);
 }
 
 export function alwaysLte(
   id: string,
   left: number,
   right: number,
-  detail?: AssertionDetail
+  detail?: AssertionDetail,
+  options?: AssertionOptionInput
 ): void {
-  defaultSdk.alwaysLte(id, left, right, detail);
+  defaultSdk.alwaysLte(id, left, right, detail, options);
 }
 
 export function alwaysGte(
   id: string,
   left: number,
   right: number,
-  detail?: AssertionDetail
+  detail?: AssertionDetail,
+  options?: AssertionOptionInput
 ): void {
-  defaultSdk.alwaysGte(id, left, right, detail);
+  defaultSdk.alwaysGte(id, left, right, detail, options);
 }
 
 export function sometimes(id: string, ok: boolean): void {
