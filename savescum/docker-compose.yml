@@ -38,6 +38,11 @@ services:
     depends_on:
       db:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 2379"]
+      interval: 200ms
+      timeout: 1s
+      retries: 50
     ports:
       - "2379:2379"
 
@@ -55,6 +60,8 @@ services:
       - --watch-progress-notify-interval=1s
     depends_on:
       db:
+        condition: service_healthy
+      kine1:
         condition: service_healthy
 
   driver:
