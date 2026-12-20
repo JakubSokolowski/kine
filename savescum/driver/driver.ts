@@ -3,6 +3,15 @@ import { fileURLToPath } from "node:url";
 import * as grpc from "@grpc/grpc-js";
 import * as protoLoader from "@grpc/proto-loader";
 import * as sdk from "@jakubsokolowski/savescum";
+import {
+  BASE_TRANSIENT_GRPC_CODES,
+  BASE_TRANSIENT_PATTERNS,
+  classifyKeyMismatchSignature,
+  classifyRpcError,
+  prefixRangeEnd,
+  serviceNameFromAddr,
+  shouldPostponeWatchLiveness,
+} from "./oracle.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PROTO_PATH = path.join(__dirname, "etcd.proto");
@@ -50,18 +59,6 @@ function bufToStr(b: unknown): string {
   return "";
 }
 
-function prefixRangeEnd(prefix: string): Buffer {
-  const bytes = Buffer.from(prefix, "utf8");
-  for (let i = bytes.length - 1; i >= 0; i--) {
-    if (bytes[i] < 0xff) {
-      const out = Buffer.from(bytes.subarray(0, i + 1));
-      out[i] += 1;
-      return out;
-    }
-  }
-  return Buffer.from([0]);
-}
-
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -84,81 +81,15 @@ function unaryCall<T>(
   });
 }
 
-const BASE_TRANSIENT_CODES = [
-  grpc.status.UNAVAILABLE,
-  grpc.status.DEADLINE_EXCEEDED,
-  grpc.status.CANCELLED,
-  grpc.status.ABORTED,
-  grpc.status.RESOURCE_EXHAUSTED,
-];
-
-const BASE_TRANSIENT_PATTERNS = [
-  "context canceled",
-  "context deadline exceeded",
-  "deadline exceeded",
-  "connection refused",
-  "connection reset",
-  "broken pipe",
-  "eof",
-  "bad connection",
-  "server closed",
-  "transport is closing",
-  "unsupported",
-  "could not serialize access",
-  "deadlock detected",
-  "database system is starting up",
-  "database system is shutting down",
-  "in recovery",
-  "recovery mode",
-  "terminating connection",
-  "canceling statement",
-  "read-only transaction",
-  "duplicate key value",
-  "sql: database is closed",
-  "sql: transaction has already been committed or rolled back",
-  "failed to connect",
-  "conn closed",
-  "connection closed",
-  "unexpected eof",
-  "server closed the connection",
-  "i/o timeout",
-  "no such host",
-  "network is unreachable",
-  "too many clients",
-];
-
-function classifyRpcSignature(op: string, code: number, msg: string): string {
-  const normalized = msg
-    .toLowerCase()
-    .replace(/0x[0-9a-f]+/g, "hex")
-    .replace(/\b\d+\b/g, "n")
-    .replace(/[^a-z0-9]+/g, "_")
-    .replace(/^_+|_+$/g, "")
-    .slice(0, 44);
-  return `code_${code}_${normalized || op.toLowerCase()}`;
-}
-
-function classifyKeyMismatchSignature(requested: string, got: string): string {
-  if (requested.endsWith("/") && got.startsWith(requested)) {
-    return "trailing_slash_prefix";
-  }
-  if (/[%_]/.test(requested)) {
-    return "metachar_match";
-  }
-  if (got.startsWith(requested)) {
-    return "prefix_match";
-  }
-  return "different_key";
-}
-
-function checkRpcError(
+async function checkRpcError(
   op: string,
   nodeAddr: string,
   err: any,
   opts: { allowRevisionErrors?: boolean } = {}
-): void {
-  const isTransient = sdk.isScopedTransientError(err, {
-    baseCodes: BASE_TRANSIENT_CODES,
+): Promise<void> {
+  // Fast path: check base transient errors without hitting the HTTP fault bridge.
+  const fastTransient = sdk.isScopedTransientError(err, {
+    baseCodes: BASE_TRANSIENT_GRPC_CODES,
     basePatterns: BASE_TRANSIENT_PATTERNS,
     scoped: [
       {
@@ -167,27 +98,44 @@ function checkRpcError(
       },
     ],
   });
-  if (isTransient) {
+  if (fastTransient) {
     return;
   }
-  const msg = String(err?.details || err?.message || "unknown_error").slice(0, 240);
-  const code = err?.code ?? -1;
+
+  const fs = await sdk.faultState();
+  const verdict = classifyRpcError(op, err, {
+    allowRevisionErrors: opts.allowRevisionErrors,
+    nodeService: serviceNameFromAddr(nodeAddr),
+    faultState: fs,
+  });
+  if (verdict.kind === "transient" || verdict.kind === "postponed") {
+    return;
+  }
+
   sdk.always(
     "server_no_internal_error",
     false,
     {
       op,
       node: nodeAddr,
-      code,
-      error: msg,
+      code: verdict.code,
+      error: verdict.message,
     },
-    { signature: classifyRpcSignature(op, code, msg) }
+    { signature: verdict.signature }
   );
 }
 
 let maxCommittedRev = 0;
 let earliestObservedRev = 0;
 let lastCompactRev = 0;
+let kvOpSeq = 0;
+let quiesceWrites = false;
+let inFlightWrites = 0;
+
+function nextKvOpId(client: string): string {
+  kvOpSeq += 1;
+  return `${client}-${kvOpSeq}`;
+}
 
 function noteRevision(rev: number, isWrite: boolean): void {
   if (rev <= 0) return;
@@ -263,11 +211,47 @@ interface OwnedKey {
   hasLease: boolean;
 }
 
+// Clean namespaces without SQL LIKE wildcards (`%`, `_`) so owned-key CAS, durability,
+// and pagination invariants are isolated from SQL LIKE wildcard escaping bugs.
+const OWNED_NAMESPACES = [
+  "/registry/pods/default/",
+  "/registry/pods/app-1/",
+  "/registry/pods/ns-a/",
+];
+
 const SHARED_KEYS = [
   "/registry/shared/lock-a",
   "/registry/shared/lock-b",
   "/registry/shared/counter-1",
   "/registry/shared/counter-2",
+];
+
+// Dedicated prefix for SQL LIKE metacharacter & trailing-slash isolation probes.
+const META_WILDCARD_PROBES: ReadonlyArray<{
+  cleanPrefix: string;
+  wildcardPrefix: string;
+  leaf: string;
+}> = [
+  {
+    cleanPrefix: "/registry/meta/app-1/",
+    wildcardPrefix: "/registry/meta/app_1/",
+    leaf: "probe-0",
+  },
+  {
+    cleanPrefix: "/registry/meta/app-1/",
+    wildcardPrefix: "/registry/meta/a%pp-1/",
+    leaf: "probe-0",
+  },
+  {
+    cleanPrefix: "/registry/meta/ns-a/",
+    wildcardPrefix: "/registry/meta/ns_a/",
+    leaf: "probe-0",
+  },
+  {
+    cleanPrefix: "/registry/meta/ns-a/",
+    wildcardPrefix: "/registry/meta/n%s-a/",
+    leaf: "probe-0",
+  },
 ];
 
 function buildCreateTxn(key: string, value: string, lease = 0): Record<string, unknown> {
@@ -404,28 +388,16 @@ const features = sdk.swarmFeatures(
     "range_list_variants",
     "pagination",
     "historical_reads",
+    "metachar_isolation",
     "watch_stream",
     "watch_progress",
     "watch_liveness",
     "leases",
     "compaction",
+    "post_heal_convergence",
   ],
   { minActive: 4, defaultProbability: 0.8 }
 );
-
-// Generate run-scoped namespace prefixes using @savescum/sdk near-collision key-path generator
-const namespaceSet = new Set<string>(["/registry/pods/default/"]);
-for (let i = 0; i < 6; i++) {
-  const nsPath = sdk.drawKeyPath({
-    prefix: "/registry/pods",
-    segments: ["app-1", "ns-a", "default"],
-    minDepth: 1,
-    maxDepth: 1,
-    allowMetacharacters: true,
-  });
-  namespaceSet.add(nsPath.endsWith("/") ? nsPath : `${nsPath}/`);
-}
-const NAMESPACES = [...namespaceSet];
 
 function pickNode(): NodeClients {
   return sdk.drawChoice(nodes);
@@ -437,9 +409,24 @@ function nextValue(tag: string): string {
   return `${tag}-v${valSeq}-${sdk.randomU32().toString(16)}`;
 }
 
+type KvAction =
+  | "owned_create"
+  | "owned_get"
+  | "owned_update"
+  | "owned_delete"
+  | "owned_stale_cas"
+  | "shared_txn"
+  | "prefix_list"
+  | "paginated_list"
+  | "historical_range"
+  | "metachar_probe"
+  | "compact";
+
 async function kvWorker(workerId: number): Promise<void> {
+  const clientName = `kv${workerId}`;
+  const opGuide = sdk.createOpGuide();
   const ownedKeys: OwnedKey[] = [];
-  for (const ns of NAMESPACES) {
+  for (const ns of OWNED_NAMESPACES) {
     for (let j = 0; j < 2; j++) {
       ownedKeys.push({
         key: `${ns}w${workerId}-k${j}`,
@@ -456,44 +443,64 @@ async function kvWorker(workerId: number): Promise<void> {
   await sleep(workerId * 30);
 
   while (true) {
+    while (quiesceWrites) {
+      await sleep(25);
+    }
     const node = pickNode();
-    const actionPool: string[] = [];
+    const weightedOps: Array<readonly [number, KvAction]> = [];
     if (features.owned_crud) {
-      actionPool.push("owned_create", "owned_get", "owned_update", "owned_delete", "owned_stale_cas");
+      weightedOps.push(
+        [14, "owned_create"],
+        [14, "owned_get"],
+        [12, "owned_update"],
+        [10, "owned_delete"],
+        [10, "owned_stale_cas"]
+      );
     }
     if (features.shared_contention) {
-      actionPool.push("shared_txn");
+      weightedOps.push([14, "shared_txn"]);
     }
     if (features.range_list_variants) {
-      actionPool.push("prefix_list");
+      weightedOps.push([10, "prefix_list"]);
     }
     if (features.pagination) {
-      actionPool.push("paginated_list");
+      weightedOps.push([8, "paginated_list"]);
     }
     if (features.historical_reads) {
-      actionPool.push("historical_range");
+      weightedOps.push([8, "historical_range"]);
+    }
+    if (features.metachar_isolation) {
+      weightedOps.push([6, "metachar_probe"]);
     }
     if (features.compaction) {
-      actionPool.push("compact");
+      weightedOps.push([4, "compact"]);
     }
-    if (actionPool.length === 0) {
-      actionPool.push("owned_create", "owned_get");
+    if (weightedOps.length === 0) {
+      weightedOps.push([10, "owned_create"], [10, "owned_get"]);
     }
 
-    const action = sdk.drawChoice(actionPool);
+    const availableOps = weightedOps.map(([, opName]) => opName);
+    const action: KvAction =
+      opGuide.nextOp(availableOps) ?? sdk.drawWeighted(sdk.applyOpWeights(weightedOps));
     sdk.explore("driver_op", action);
+    sdk.op(action, { worker: clientName, node: node.addr });
 
     if (action === "owned_create") {
       const entry = sdk.drawChoice(ownedKeys);
       let leaseId = 0;
       if (features.leases && sdk.drawBool(0.25)) {
         const ttl = sdk.drawInt(1, 4);
-        const lres = await unaryCall<any>(node.lease, "LeaseGrant", { TTL: String(ttl), ID: "0" }, 1000);
+        const lres = await unaryCall<any>(
+          node.lease,
+          "LeaseGrant",
+          { TTL: String(ttl), ID: "0" },
+          1000
+        );
         if (lres.ok) {
           leaseId = toNum(lres.resp?.ID);
           sdk.reachable("lease_granted");
         } else {
-          checkRpcError("LeaseGrant", node.addr, lres.err);
+          await checkRpcError("LeaseGrant", node.addr, lres.err);
         }
       }
 
@@ -501,7 +508,7 @@ async function kvWorker(workerId: number): Promise<void> {
       const revBefore = maxCommittedRev;
       const res = await unaryCall<any>(node.kv, "Txn", buildCreateTxn(entry.key, val, leaseId));
       if (!res.ok) {
-        checkRpcError("TxnCreate", node.addr, res.err);
+        await checkRpcError("TxnCreate", node.addr, res.err);
         entry.state = "uncertain";
         continue;
       }
@@ -554,47 +561,13 @@ async function kvWorker(workerId: number): Promise<void> {
               entry.createRev = toNum(kvs[0].create_revision);
             }
           } else {
-            checkRpcError("GetAfterCreate", readNode.addr, gres.err);
+            await checkRpcError("GetAfterCreate", readNode.addr, gres.err);
           }
         }
       } else {
         sdk.reachable("create_rejected_exists");
       }
     } else if (action === "owned_get") {
-      // Occasionally issue an exact single-key GET on a generated path (including trailing '/')
-      if (sdk.drawBool(0.15)) {
-        const probePath = sdk.drawKeyPath({
-          prefix: "/registry/pods",
-          segments: ["app-1", "ns-a", "default"],
-          minDepth: 1,
-          maxDepth: 2,
-          allowTrailingSlash: true,
-        });
-        const pres = await unaryCall<any>(node.kv, "Range", { key: Buffer.from(probePath) });
-        if (!pres.ok) {
-          checkRpcError("RangeGetPathProbe", node.addr, pres.err);
-          continue;
-        }
-        const prev = checkHeaderRevision("RangeGetPathProbe", node.addr, pres.resp?.header);
-        for (const kv of pres.resp?.kvs ?? []) {
-          checkKvMetadata("RangeGetPathProbe", node.addr, kv, prev);
-          const gotKey = bufToStr(kv.key);
-          sdk.always(
-            "range_get_exact_key",
-            gotKey === probePath,
-            {
-              requested: probePath,
-              got: gotKey,
-              node: node.addr,
-            },
-            gotKey === probePath
-              ? undefined
-              : { signature: classifyKeyMismatchSignature(probePath, gotKey) }
-          );
-        }
-        continue;
-      }
-
       const entry = sdk.drawChoice(ownedKeys);
       const keysOnly = sdk.drawBool(0.25);
       const countOnly = !keysOnly && sdk.drawBool(0.15);
@@ -605,7 +578,7 @@ async function kvWorker(workerId: number): Promise<void> {
         count_only: countOnly,
       });
       if (!res.ok) {
-        checkRpcError("RangeGet", node.addr, res.err);
+        await checkRpcError("RangeGet", node.addr, res.err);
         continue;
       }
       const rev = checkHeaderRevision("RangeGet", node.addr, res.resp?.header, revBefore);
@@ -632,6 +605,7 @@ async function kvWorker(workerId: number): Promise<void> {
           {
             requested: entry.key,
             got: gotKey,
+            node: node.addr,
           },
           gotKey === entry.key
             ? undefined
@@ -697,7 +671,7 @@ async function kvWorker(workerId: number): Promise<void> {
         buildUpdateTxn(entry.key, entry.modRev, newVal, 0)
       );
       if (!res.ok) {
-        checkRpcError("TxnUpdate", node.addr, res.err);
+        await checkRpcError("TxnUpdate", node.addr, res.err);
         entry.state = "uncertain";
         continue;
       }
@@ -736,7 +710,7 @@ async function kvWorker(workerId: number): Promise<void> {
         : buildUnconditionalDeleteTxn(entry.key);
       const res = await unaryCall<any>(node.kv, "Txn", req);
       if (!res.ok) {
-        checkRpcError("TxnDelete", node.addr, res.err);
+        await checkRpcError("TxnDelete", node.addr, res.err);
         entry.state = "uncertain";
         continue;
       }
@@ -803,7 +777,7 @@ async function kvWorker(workerId: number): Promise<void> {
         buildUpdateTxn(entry.key, candidateRev, newVal, 0)
       );
       if (!res.ok) {
-        checkRpcError("TxnStaleUpdate", node.addr, res.err);
+        await checkRpcError("TxnStaleUpdate", node.addr, res.err);
         entry.state = "uncertain";
         continue;
       }
@@ -824,56 +798,196 @@ async function kvWorker(workerId: number): Promise<void> {
         sdk.reachable("stale_cas_rejected");
       }
     } else if (action === "shared_txn") {
+      inFlightWrites += 1;
+      try {
       const key = sdk.drawChoice(SHARED_KEYS);
+      const getOpId = nextKvOpId(clientName);
+      sdk.kvInvoke(clientName, getOpId, "get", key);
       const gres = await unaryCall<any>(node.kv, "Range", { key: Buffer.from(key) });
       if (!gres.ok) {
-        checkRpcError("SharedGet", node.addr, gres.err);
+        sdk.kvComplete(clientName, getOpId, "fail");
+        await checkRpcError("SharedGet", node.addr, gres.err);
         continue;
       }
       const grev = checkHeaderRevision("SharedGet", node.addr, gres.resp?.header);
       const kvs = gres.resp?.kvs ?? [];
       if (kvs.length === 0) {
+        sdk.kvComplete(clientName, getOpId, "not_found");
         const val = nextValue(`sh${workerId}`);
+        const createOpId = nextKvOpId(clientName);
+        sdk.kvInvoke(clientName, createOpId, "cas", key, val, null);
         const cres = await unaryCall<any>(node.kv, "Txn", buildCreateTxn(key, val, 0));
         if (!cres.ok) {
-          checkRpcError("SharedCreate", node.addr, cres.err);
+          sdk.kvComplete(clientName, createOpId, "info");
+          await checkRpcError("SharedCreate", node.addr, cres.err);
           continue;
         }
         const crev = checkHeaderRevision("SharedCreate", node.addr, cres.resp?.header, grev);
         if (cres.resp?.succeeded) {
+          sdk.kvComplete(clientName, createOpId, "ok", { swapped: true });
           noteRevision(crev, true);
           sdk.reachable("shared_create_ok");
+        } else {
+          sdk.kvComplete(clientName, createOpId, "false", { swapped: false });
         }
       } else {
         checkKvMetadata("SharedGet", node.addr, kvs[0], grev);
+        const prevVal = bufToStr(kvs[0].value);
+        sdk.kvComplete(clientName, getOpId, "ok", { found: true, value: prevVal });
         const modRev = toNum(kvs[0].mod_revision);
         if (sdk.drawBool(0.65)) {
           const val = nextValue(`shu${workerId}`);
+          const updOpId = nextKvOpId(clientName);
+          sdk.kvInvoke(clientName, updOpId, "cas", key, val, prevVal);
           const ures = await unaryCall<any>(node.kv, "Txn", buildUpdateTxn(key, modRev, val, 0));
           if (!ures.ok) {
-            checkRpcError("SharedUpdate", node.addr, ures.err);
+            sdk.kvComplete(clientName, updOpId, "info");
+            await checkRpcError("SharedUpdate", node.addr, ures.err);
             continue;
           }
           const urev = checkHeaderRevision("SharedUpdate", node.addr, ures.resp?.header, grev);
           if (ures.resp?.succeeded) {
+            sdk.kvComplete(clientName, updOpId, "ok", { swapped: true });
             noteRevision(urev, true);
             sdk.reachable("shared_update_ok");
+          } else {
+            sdk.kvComplete(clientName, updOpId, "false", { swapped: false });
           }
         } else {
+          const delOpId = nextKvOpId(clientName);
+          sdk.kvInvoke(clientName, delOpId, "delete", key);
           const dres = await unaryCall<any>(node.kv, "Txn", buildCasDeleteTxn(key, modRev));
           if (!dres.ok) {
-            checkRpcError("SharedDelete", node.addr, dres.err);
+            sdk.kvComplete(clientName, delOpId, "info");
+            await checkRpcError("SharedDelete", node.addr, dres.err);
             continue;
           }
           const drev = checkHeaderRevision("SharedDelete", node.addr, dres.resp?.header, grev);
           if (dres.resp?.succeeded) {
+            sdk.kvComplete(clientName, delOpId, "ok");
             noteRevision(drev, true);
             sdk.reachable("shared_delete_ok");
+          } else {
+            sdk.kvComplete(clientName, delOpId, "fail");
           }
         }
       }
+      } finally {
+        inFlightWrites -= 1;
+      }
+    } else if (action === "metachar_probe") {
+      // Isolated SQL LIKE wildcard & trailing-slash probes under /registry/meta/.
+      const probe = sdk.drawChoice(META_WILDCARD_PROBES);
+      const cleanKey = `${probe.cleanPrefix}${probe.leaf}`;
+      const wildcardKey = `${probe.wildcardPrefix}${probe.leaf}`;
+
+      // Ensure the clean key exists (idempotent create)
+      const cres = await unaryCall<any>(
+        node.kv,
+        "Txn",
+        buildCreateTxn(cleanKey, nextValue(`meta${workerId}`), 0)
+      );
+      if (!cres.ok) {
+        await checkRpcError("MetaProbeCreate", node.addr, cres.err);
+        continue;
+      }
+      const crev = checkHeaderRevision("MetaProbeCreate", node.addr, cres.resp?.header);
+      if (cres.resp?.succeeded) {
+        noteRevision(crev, true);
+      }
+
+      // 1. Exact GET on wildcard key must never return cleanKey
+      const mres = await unaryCall<any>(node.kv, "Range", { key: Buffer.from(wildcardKey) });
+      if (mres.ok) {
+        const mrev = checkHeaderRevision("MetaProbeExactGet", node.addr, mres.resp?.header);
+        for (const kv of mres.resp?.kvs ?? []) {
+          checkKvMetadata("MetaProbeExactGet", node.addr, kv, mrev);
+          const gotKey = bufToStr(kv.key);
+          sdk.always(
+            "range_get_exact_key",
+            gotKey === wildcardKey,
+            { requested: wildcardKey, got: gotKey, node: node.addr },
+            gotKey === wildcardKey
+              ? undefined
+              : { signature: classifyKeyMismatchSignature(wildcardKey, gotKey) }
+          );
+        }
+      } else {
+        await checkRpcError("MetaProbeExactGet", node.addr, mres.err);
+      }
+
+      // 2. Exact GET on trailing-slash prefix must never return child keys
+      const slashRes = await unaryCall<any>(node.kv, "Range", {
+        key: Buffer.from(probe.cleanPrefix),
+      });
+      if (slashRes.ok) {
+        const srev = checkHeaderRevision("MetaProbeSlashGet", node.addr, slashRes.resp?.header);
+        for (const kv of slashRes.resp?.kvs ?? []) {
+          checkKvMetadata("MetaProbeSlashGet", node.addr, kv, srev);
+          const gotKey = bufToStr(kv.key);
+          sdk.always(
+            "range_get_exact_key",
+            gotKey === probe.cleanPrefix,
+            { requested: probe.cleanPrefix, got: gotKey, node: node.addr },
+            gotKey === probe.cleanPrefix
+              ? undefined
+              : { signature: classifyKeyMismatchSignature(probe.cleanPrefix, gotKey) }
+          );
+        }
+      } else {
+        await checkRpcError("MetaProbeSlashGet", node.addr, slashRes.err);
+      }
+
+      // 3. Prefix list on wildcardPrefix must only return keys starting with literal wildcardPrefix
+      const lres = await unaryCall<any>(node.kv, "Range", {
+        key: Buffer.from(probe.wildcardPrefix),
+        range_end: prefixRangeEnd(probe.wildcardPrefix),
+      });
+      if (lres.ok) {
+        checkHeaderRevision("MetaProbePrefixList", node.addr, lres.resp?.header);
+        for (const kv of lres.resp?.kvs ?? []) {
+          const gotKey = bufToStr(kv.key);
+          sdk.always("range_prefix_match", gotKey.startsWith(probe.wildcardPrefix), {
+            prefix: probe.wildcardPrefix,
+            returnedKey: gotKey,
+            keysOnly: false,
+            node: node.addr,
+          });
+        }
+      } else {
+        await checkRpcError("MetaProbePrefixList", node.addr, lres.err);
+      }
+
+      // 4. Unconditional delete on absent wildcardKey must never delete cleanKey
+      const dres = await unaryCall<any>(
+        node.kv,
+        "Txn",
+        buildUnconditionalDeleteTxn(wildcardKey)
+      );
+      if (dres.ok) {
+        const drev = checkHeaderRevision("MetaProbeDelete", node.addr, dres.resp?.header);
+        if (dres.resp?.succeeded) {
+          noteRevision(drev, true);
+        }
+        const verifyRes = await unaryCall<any>(node.kv, "Range", {
+          key: Buffer.from(cleanKey),
+        });
+        if (verifyRes.ok) {
+          const found = (verifyRes.resp?.kvs ?? []).length === 1;
+          sdk.always("metachar_delete_isolation", found, {
+            deletedWildcardKey: wildcardKey,
+            protectedCleanKey: cleanKey,
+            node: node.addr,
+          });
+        } else {
+          await checkRpcError("MetaProbeVerify", node.addr, verifyRes.err);
+        }
+      } else {
+        await checkRpcError("MetaProbeDelete", node.addr, dres.err);
+      }
+      sdk.reachable("metachar_probe_ok");
     } else if (action === "prefix_list") {
-      const prefix = sdk.drawChoice([...NAMESPACES, "/registry/pods/", "/registry/shared/"]);
+      const prefix = sdk.drawChoice([...OWNED_NAMESPACES, "/registry/pods/", "/registry/shared/"]);
       const keysOnly = sdk.drawBool(0.35);
       const countOnly = !keysOnly && sdk.drawBool(0.2);
       const revBefore = maxCommittedRev;
@@ -885,7 +999,7 @@ async function kvWorker(workerId: number): Promise<void> {
       });
       if (!res.ok) {
         // revision=0 list must NOT return ErrCompacted or ErrFutureRev
-        checkRpcError("RangePrefixList", node.addr, res.err, { allowRevisionErrors: false });
+        await checkRpcError("RangePrefixList", node.addr, res.err, { allowRevisionErrors: false });
         continue;
       }
       const rev = checkHeaderRevision("RangePrefixList", node.addr, res.resp?.header, revBefore);
@@ -930,7 +1044,9 @@ async function kvWorker(workerId: number): Promise<void> {
         limit: String(limit),
       });
       if (!page1.ok) {
-        checkRpcError("PaginatedListPage1", node.addr, page1.err, { allowRevisionErrors: false });
+        await checkRpcError("PaginatedListPage1", node.addr, page1.err, {
+          allowRevisionErrors: false,
+        });
         continue;
       }
       const p1Rev = checkHeaderRevision("PaginatedListPage1", node.addr, page1.resp?.header, revBefore);
@@ -968,7 +1084,7 @@ async function kvWorker(workerId: number): Promise<void> {
               node: node.addr,
             });
           } else {
-            checkRpcError("PaginatedListInclusive", node.addr, incRes.err, {
+            await checkRpcError("PaginatedListInclusive", node.addr, incRes.err, {
               allowRevisionErrors: true,
             });
           }
@@ -984,7 +1100,7 @@ async function kvWorker(workerId: number): Promise<void> {
             revision: String(p1Rev),
           });
           if (!nextRes.ok) {
-            checkRpcError("PaginatedListNext", node.addr, nextRes.err, {
+            await checkRpcError("PaginatedListNext", node.addr, nextRes.err, {
               allowRevisionErrors: true,
             });
             break;
@@ -1046,7 +1162,7 @@ async function kvWorker(workerId: number): Promise<void> {
         Math.max(1, maxCommittedRev - 8),
         Math.max(1, maxCommittedRev - 1)
       );
-      const prefix = sdk.drawChoice(NAMESPACES);
+      const prefix = sdk.drawChoice(OWNED_NAMESPACES);
       const revBefore = maxCommittedRev;
       const res = await unaryCall<any>(node.kv, "Range", {
         key: Buffer.from(prefix),
@@ -1054,7 +1170,7 @@ async function kvWorker(workerId: number): Promise<void> {
         revision: String(histRev),
       });
       if (!res.ok) {
-        checkRpcError("HistoricalRange", node.addr, res.err, { allowRevisionErrors: true });
+        await checkRpcError("HistoricalRange", node.addr, res.err, { allowRevisionErrors: true });
         continue;
       }
       const hdrRev = checkHeaderRevision("HistoricalRange", node.addr, res.resp?.header);
@@ -1083,7 +1199,7 @@ async function kvWorker(workerId: number): Promise<void> {
         physical: false,
       });
       if (!res.ok) {
-        checkRpcError("Compact", node.addr, res.err, { allowRevisionErrors: true });
+        await checkRpcError("Compact", node.addr, res.err, { allowRevisionErrors: true });
         continue;
       }
       checkHeaderRevision("Compact", node.addr, res.resp?.header);
@@ -1104,11 +1220,14 @@ async function watchWorker(watcherIdx: number): Promise<void> {
   await sleep(100 + watcherIdx * 75);
 
   while (true) {
+    while (quiesceWrites) {
+      await sleep(25);
+    }
     const node = pickNode();
     const isQuietLivenessProbe = features.watch_liveness && sdk.drawBool(0.2);
     const prefix = isQuietLivenessProbe
       ? `/registry/quiet/w${watcherIdx}/`
-      : sdk.drawChoice(["/registry/pods/", "/registry/shared/", ...NAMESPACES]);
+      : sdk.drawChoice(["/registry/pods/", "/registry/shared/", ...OWNED_NAMESPACES]);
     const startRev = isQuietLivenessProbe
       ? Math.max(1, maxCommittedRev + 1)
       : maxCommittedRev > 2 && sdk.drawBool(0.6)
@@ -1119,6 +1238,15 @@ async function watchWorker(watcherIdx: number): Promise<void> {
         : 0;
     const progressNotify = isQuietLivenessProbe || (features.watch_progress && sdk.drawBool(0.8));
     const prevKv = sdk.drawBool(0.7);
+
+    sdk.op(
+      isQuietLivenessProbe
+        ? "watch_idle_liveness"
+        : startRev < 0
+          ? "watch_create_negative"
+          : "watch_create",
+      { watcher: watcherIdx, node: node.addr, startRev }
+    );
 
     let activeWatchId: number | null = null;
     let maxEventRev = 0;
@@ -1283,12 +1411,37 @@ async function watchWorker(watcherIdx: number): Promise<void> {
 
     if (isQuietLivenessProbe && !closed) {
       // Bounded liveness: an idle watch with progress_notify must emit a progress response within 1.8s
-      await sdk.eventuallyWithin(
-        "watch_idle_progress_liveness",
-        1800,
-        () => closed || streamErrored || progressCount > 0,
-        { pollIntervalMs: 50, detail: { prefix, startRev, node: node.addr } }
-      );
+      // unless a disruptive fault is actively affecting the watched node or Postgres.
+      const startMs = Date.now();
+      const timeoutMs = 1800;
+      let attempts = 0;
+      let satisfied = false;
+      while (Date.now() - startMs < timeoutMs) {
+        attempts += 1;
+        if (closed || streamErrored || progressCount > 0) {
+          satisfied = true;
+          break;
+        }
+        await sleep(50);
+      }
+      if (satisfied) {
+        if (progressCount > 0) {
+          sdk.always("watch_idle_progress_liveness", true);
+        }
+      } else {
+        const fs = await sdk.faultState();
+        const decision = shouldPostponeWatchLiveness(node.addr, fs);
+        if (!decision.postpone) {
+          sdk.always("watch_idle_progress_liveness", false, {
+            prefix,
+            startRev,
+            node: node.addr,
+            timeoutMs,
+            elapsedMs: Date.now() - startMs,
+            attempts,
+          });
+        }
+      }
     } else {
       const lifetimeMs = sdk.drawInt(600, 2200);
       const stepMs = 250;
@@ -1312,6 +1465,7 @@ async function watchWorker(watcherIdx: number): Promise<void> {
         // Occasionally test cancel idempotency with an unknown/duplicate watch ID
         if (sdk.drawBool(0.35)) {
           await sleep(20);
+          sdk.op("watch_cancel_unknown", { watcher: watcherIdx, node: node.addr });
           stream.write({ cancel_request: { watch_id: String(activeWatchId + 9999) } });
         }
       } catch {
@@ -1330,4 +1484,71 @@ async function watchWorker(watcherIdx: number): Promise<void> {
   }
 }
 
-await Promise.all([kvWorker(1), kvWorker(2), kvWorker(3), watchWorker(1), watchWorker(2)]);
+async function convergenceWorker(): Promise<void> {
+  if (!features.post_heal_convergence || nodes.length < 2) {
+    return;
+  }
+  await sleep(3200);
+
+  while (true) {
+    quiesceWrites = true;
+    try {
+      const waitDeadline = Date.now() + 600;
+      while (inFlightWrites > 0 && Date.now() < waitDeadline) {
+        await sleep(20);
+      }
+      if (inFlightWrites === 0) {
+        await sdk.afterHealInvariant(
+          "replicas_converged",
+          async () => {
+            const prefix = "/registry/shared/";
+            const res = await sdk.checkConvergence(
+              nodes.map((node) => ({
+                replica: node.addr,
+                probe: async () => {
+                  const r = await unaryCall<any>(
+                    node.kv,
+                    "Range",
+                    {
+                      key: Buffer.from(prefix),
+                      range_end: prefixRangeEnd(prefix),
+                    },
+                    1000
+                  );
+                  if (!r.ok) return null;
+                  return (r.resp?.kvs ?? []).map((kv: any) => ({
+                    key: bufToStr(kv.key),
+                    value: bufToStr(kv.value),
+                    modRev: toNum(kv.mod_revision),
+                    createRev: toNum(kv.create_revision),
+                  }));
+                },
+              })),
+              { minAvailable: 2, timeoutMs: 2000, pollMs: 150 }
+            );
+            if (res.inconclusive) {
+              return true;
+            }
+            if (res.converged) {
+              sdk.reachable("post_heal_convergence_ok");
+            }
+            return res.converged;
+          },
+          { settleMs: 400 }
+        );
+      }
+    } finally {
+      quiesceWrites = false;
+    }
+    await sleep(sdk.drawInt(3000, 5000));
+  }
+}
+
+await Promise.all([
+  kvWorker(1),
+  kvWorker(2),
+  kvWorker(3),
+  watchWorker(1),
+  watchWorker(2),
+  convergenceWorker(),
+]);

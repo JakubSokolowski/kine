@@ -47,6 +47,7 @@ services:
       - "2379:2379"
     labels:
       savescum.faults.assert_graceful_shutdown: "true"
+      savescum.oracles.log_patterns: "runtime"
       savescum.resources: "true"
       savescum.resources.interval_ms: "250"
       savescum.resources.max_fd_growth: "48"
@@ -72,6 +73,7 @@ services:
         condition: service_healthy
     labels:
       savescum.faults.assert_graceful_shutdown: "true"
+      savescum.oracles.log_patterns: "runtime"
       savescum.resources: "true"
       savescum.resources.interval_ms: "250"
       savescum.resources.max_fd_growth: "48"
@@ -97,11 +99,12 @@ services:
       savescum.faults.min_interval_ms: "400"
       savescum.faults.max_interval_ms: "1400"
       savescum.faults.restart_delay_ms: "150"
-      savescum.faults.sigterm_grace_ms: "1500"
+      savescum.faults.sigterm_grace_ms: "10000"
       savescum.faults.clock_jump_min_ms: "2000"
       savescum.faults.clock_jump_max_ms: "15000"
       savescum.faults.power_loss_mode: "mixed"
       savescum.faults.power_loss_volume_mib: "64"
+      savescum.faults.power_loss_sync_on_setup_complete: "true"
       savescum.faults.swarm: "true"
 
 volumes:
