@@ -168,7 +168,7 @@ func New(ctx context.Context, wg *sync.WaitGroup, cfg *drivers.Config) (bool, se
 		return err.Error()
 	}
 
-	if err := setup(dialect.DB); err != nil {
+	if err := setupWithRetry(ctx, dialect.DB); err != nil {
 		return false, nil, err
 	}
 
@@ -176,11 +176,44 @@ func New(ctx context.Context, wg *sync.WaitGroup, cfg *drivers.Config) (bool, se
 	return true, logstructured.New(sqllog.New(dialect, cfg.CompactInterval, cfg.CompactIntervalJitter, cfg.CompactTimeout, cfg.CompactMinRetain, cfg.CompactBatchSize, cfg.PollBatchSize)), nil
 }
 
-func setup(db *sql.DB) error {
+const (
+	setupMaxAttempts    = 300
+	setupInitialBackoff = 100 * time.Millisecond
+	setupMaxBackoff     = time.Second
+)
+
+func setupWithRetry(ctx context.Context, db *sql.DB) error {
+	backoff := setupInitialBackoff
+	var err error
+	for attempt := 1; attempt <= setupMaxAttempts; attempt++ {
+		err = setup(ctx, db)
+		if err == nil {
+			return nil
+		}
+		if ctx.Err() != nil || attempt == setupMaxAttempts {
+			return err
+		}
+		logrus.Errorf("Failed to configure database schema (attempt %d/%d): %v", attempt, setupMaxAttempts, err)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(backoff):
+		}
+		if backoff < setupMaxBackoff {
+			backoff *= 2
+			if backoff > setupMaxBackoff {
+				backoff = setupMaxBackoff
+			}
+		}
+	}
+	return err
+}
+
+func setup(ctx context.Context, db *sql.DB) error {
 	logrus.Infof("Configuring database table schema and indexes, this may take a moment...")
 	var version string
 	collationSupported := true
-	if err := db.QueryRow("select version()").Scan(&version); err == nil && strings.Contains(strings.ToLower(version), "cockroachdb") {
+	if err := db.QueryRowContext(ctx, "select version()").Scan(&version); err == nil && strings.Contains(strings.ToLower(version), "cockroachdb") {
 		// CockroadDB does not seem to support "C" as a collation
 		// It looks like it's using golang.org/x/text/language and ends up calling something like v, err := language.Parse("C")
 		// which parses it as a BCP47 language tag instead of a collation.
@@ -192,7 +225,7 @@ func setup(db *sql.DB) error {
 		if !collationSupported {
 			stmt = strings.ReplaceAll(stmt, ` COLLATE "C"`, "")
 		}
-		if _, err := db.Exec(stmt); err != nil {
+		if _, err := db.ExecContext(ctx, stmt); err != nil {
 			return err
 		}
 	}
@@ -212,7 +245,7 @@ func setup(db *sql.DB) error {
 			continue
 		}
 		logrus.Tracef("SETUP EXEC MIGRATION %d: %v", i, util.Stripped(stmt))
-		if _, err := db.Exec(stmt); err != nil {
+		if _, err := db.ExecContext(ctx, stmt); err != nil {
 			return err
 		}
 	}

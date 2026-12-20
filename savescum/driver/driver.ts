@@ -1422,19 +1422,29 @@ async function watchWorker(watcherIdx: number): Promise<void> {
 
     if (isQuietLivenessProbe && !closed) {
       // Bounded liveness: an idle watch with progress_notify must emit a progress response within 1.8s
-      // unless a disruptive fault affected the watched node or Postgres during the window.
-      const startMs = performance.now();
+      // of watch creation unless a disruptive fault affected the watched node or Postgres during the window.
+      // Poll faultState on every 50ms tick so short kills/restarts (e.g. 90-108ms) cannot slip between polls.
+      const probeStartMs = performance.now();
+      let createdAtMs: number | null = activeWatchId !== null ? probeStartMs : null;
       const timeoutMs = 1800;
       let attempts = 0;
       let satisfied = false;
       let faultObservedDuringWindow = false;
-      while (performance.now() - startMs < timeoutMs) {
+      while (true) {
+        const now = performance.now();
+        if (createdAtMs === null && activeWatchId !== null) {
+          createdAtMs = now;
+        }
+        const deadlineStartMs = createdAtMs ?? probeStartMs;
+        if (now - deadlineStartMs >= timeoutMs) {
+          break;
+        }
         attempts += 1;
         if (closed || streamErrored || progressCount > 0) {
           satisfied = true;
           break;
         }
-        if (!faultObservedDuringWindow && attempts % 6 === 1) {
+        if (!faultObservedDuringWindow) {
           const fs = await sdk.faultState();
           if (shouldPostponeWatchLiveness(node.addr, fs).postpone) {
             faultObservedDuringWindow = true;
@@ -1455,7 +1465,8 @@ async function watchWorker(watcherIdx: number): Promise<void> {
             startRev,
             node: node.addr,
             timeoutMs,
-            elapsedMs: Math.round(performance.now() - startMs),
+            elapsedMs: Math.round(performance.now() - (createdAtMs ?? probeStartMs)),
+            created: createdAtMs !== null,
             attempts,
           });
         }

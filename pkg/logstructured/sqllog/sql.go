@@ -16,7 +16,14 @@ import (
 	"github.com/sirupsen/logrus"
 )
 
-const minCompactBatchSize = 100
+const (
+	minCompactBatchSize = 100
+	startMaxAttempts    = 300
+	startInitialBackoff = 100 * time.Millisecond
+	startMaxBackoff     = time.Second
+)
+
+var compactStartRetryBackoff = startInitialBackoff
 
 type SQLLog struct {
 	d                     server.Dialect
@@ -54,7 +61,30 @@ func (s *SQLLog) Start(ctx context.Context) error {
 	}
 
 	s.ctx = ctx
-	return s.compactStart(s.ctx)
+	backoff := compactStartRetryBackoff
+	var err error
+	for attempt := 1; attempt <= startMaxAttempts; attempt++ {
+		err = s.compactStart(s.ctx)
+		if err == nil {
+			return nil
+		}
+		if ctx.Err() != nil || attempt == startMaxAttempts {
+			return err
+		}
+		logrus.Errorf("Failed to initialize compact revision (attempt %d/%d): %v", attempt, startMaxAttempts, err)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(backoff):
+		}
+		if backoff < startMaxBackoff {
+			backoff *= 2
+			if backoff > startMaxBackoff {
+				backoff = startMaxBackoff
+			}
+		}
+	}
+	return err
 }
 
 func (s *SQLLog) compactStart(ctx context.Context) error {

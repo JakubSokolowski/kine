@@ -105,6 +105,10 @@ services:
       savescum.faults.power_loss_mode: "mixed"
       savescum.faults.power_loss_volume_mib: "64"
       savescum.faults.power_loss_sync_on_setup_complete: "true"
+      # Exclude disk_io_error: on Linux buffered I/O, block-layer write EIO clears PG_dirty without
+      # evicting the page cache, causing PostgreSQL 17 recovery after container-only restart to skip
+      # WAL redo and silently expose zeroed heap blocks on a later unmount/reboot (Linux fsyncgate).
+      savescum.faults.kinds: "partition,asymmetric_partition,drop,delay,reorder,duplicate,tcp_rst,dns_fault,pause,kill,sigterm,clock_jump,clock_skew,power_loss,disk_full,disk_slow,cpu_throttle,memory_pressure"
       savescum.faults.swarm: "true"
 
 volumes:
