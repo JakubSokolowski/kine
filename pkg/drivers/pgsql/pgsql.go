@@ -87,7 +87,7 @@ func New(ctx context.Context, wg *sync.WaitGroup, cfg *drivers.Config) (bool, se
 			FROM
 				kine AS kv
 			WHERE
-				kv.name LIKE ? 
+				kv.name LIKE ? ESCAPE '\' 
 				%%s
 			ORDER BY kv.name, theid DESC
 		) AS maxkv
@@ -95,6 +95,7 @@ func New(ctx context.Context, wg *sync.WaitGroup, cfg *drivers.Config) (bool, se
 			maxkv.deleted = 0 OR ?
 		ORDER BY maxkv.name, maxkv.theid DESC
 	`
+	listSQL := fmt.Sprintf(listFmt, columns)
 	listValSQL := fmt.Sprintf(listFmt, withVal)
 
 	countSQL := `
@@ -106,7 +107,7 @@ func New(ctx context.Context, wg *sync.WaitGroup, cfg *drivers.Config) (bool, se
 				kv.id AS theid, kv.deleted
 			FROM kine AS kv
 			WHERE
-				kv.name LIKE ?
+				kv.name LIKE ? ESCAPE '\'
 				%s
 			ORDER BY kv.name, theid DESC
 			) AS c
@@ -130,11 +131,20 @@ func New(ctx context.Context, wg *sync.WaitGroup, cfg *drivers.Config) (bool, se
 				kd.id <= $2
 		) AS ks
 		WHERE kv.id = ks.id`
-	dialect.GetCurrentSQL = q(fmt.Sprintf(listValSQL, "AND kv.name > ?"))
-	dialect.ListRevisionStartSQL = q(fmt.Sprintf(listValSQL, "AND kv.id <= ?"))
-	dialect.GetRevisionAfterSQL = q(fmt.Sprintf(listValSQL, "AND kv.name > ? AND kv.id <= ?"))
+	dialect.GetCurrentSQL = q(fmt.Sprintf(listSQL, "AND kv.name > ?"))
+	dialect.GetCurrentValSQL = q(fmt.Sprintf(listValSQL, "AND kv.name > ?"))
+	dialect.GetCurrentInclusiveSQL = q(fmt.Sprintf(listSQL, "AND kv.name >= ?"))
+	dialect.GetCurrentValInclusiveSQL = q(fmt.Sprintf(listValSQL, "AND kv.name >= ?"))
+	dialect.ListRevisionStartSQL = q(fmt.Sprintf(listSQL, "AND kv.id <= ?"))
+	dialect.ListRevisionStartValSQL = q(fmt.Sprintf(listValSQL, "AND kv.id <= ?"))
+	dialect.GetRevisionAfterSQL = q(fmt.Sprintf(listSQL, "AND kv.name > ? AND kv.id <= ?"))
+	dialect.GetRevisionAfterValSQL = q(fmt.Sprintf(listValSQL, "AND kv.name > ? AND kv.id <= ?"))
+	dialect.GetRevisionAfterInclusiveSQL = q(fmt.Sprintf(listSQL, "AND kv.name >= ? AND kv.id <= ?"))
+	dialect.GetRevisionAfterValInclSQL = q(fmt.Sprintf(listValSQL, "AND kv.name >= ? AND kv.id <= ?"))
 	dialect.CountCurrentSQL = q(fmt.Sprintf(countSQL, "AND kv.name > ?"))
+	dialect.CountCurrentInclusiveSQL = q(fmt.Sprintf(countSQL, "AND kv.name >= ?"))
 	dialect.CountRevisionSQL = q(fmt.Sprintf(countSQL, "AND kv.name > ? AND kv.id <= ?"))
+	dialect.CountRevisionInclusiveSQL = q(fmt.Sprintf(countSQL, "AND kv.name >= ? AND kv.id <= ?"))
 	dialect.FillRetryDuration = time.Millisecond + 5
 	dialect.InsertRetry = func(err error) bool {
 		if err, ok := err.(*pgconn.PgError); ok && err.Code == pgerrcode.UniqueViolation && err.ConstraintName == "kine_pkey" {

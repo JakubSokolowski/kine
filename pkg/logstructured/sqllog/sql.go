@@ -273,7 +273,9 @@ func (s *SQLLog) compact(compactRev int64, targetCompactRev int64) (int64, int64
 	// only commit the transaction if we make it all the way through deleting and
 	// updating the compact revision without any errors. The deferred rollback
 	// becomes a no-op if the transaction is committed.
-	t.MustCommit()
+	if err := t.Commit(); err != nil {
+		return 0, 0, errors.Wrap(err, "failed to commit compact transaction")
+	}
 	logrus.Infof("COMPACT deleted %d rows from %d revisions in %s - compacted to %d/%d", deletedRows, (targetCompactRev - compactRev), time.Since(start), targetCompactRev, currentRev)
 
 	return targetCompactRev, currentRev, nil
@@ -285,9 +287,6 @@ func (s *SQLLog) postCompact() error {
 }
 
 func (s *SQLLog) CurrentRevision(ctx context.Context) (int64, error) {
-	if s.currentRev != 0 {
-		return s.currentRev, nil
-	}
 	return s.d.CurrentRevision(ctx)
 }
 
@@ -295,9 +294,15 @@ func (s *SQLLog) CompactRevision(ctx context.Context) (int64, error) {
 	return s.d.GetCompactRevision(ctx)
 }
 
+func escapeLike(s string) string {
+	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(s)
+}
+
 func (s *SQLLog) After(ctx context.Context, prefix string, revision, limit int64) (int64, []*server.Event, error) {
 	if strings.HasSuffix(prefix, "/") {
-		prefix += "%"
+		prefix = escapeLike(prefix) + "%"
+	} else {
+		prefix = escapeLike(prefix)
 	}
 
 	rows, err := s.d.After(ctx, prefix, revision, limit)
@@ -326,23 +331,32 @@ func (s *SQLLog) After(ctx context.Context, prefix string, revision, limit int64
 	return rev, result, err
 }
 
-func (s *SQLLog) List(ctx context.Context, prefix, startKey string, limit, revision int64, includeDeleted, keysOnly bool) (int64, []*server.Event, error) {
-	var (
-		rows *sql.Rows
-		err  error
-	)
+func (s *SQLLog) Get(ctx context.Context, key string, revision int64, includeDeleted, keysOnly bool) (int64, []*server.Event, error) {
+	return s.listQuery(ctx, escapeLike(key), "", 1, revision, includeDeleted, keysOnly)
+}
 
+func (s *SQLLog) List(ctx context.Context, prefix, startKey string, limit, revision int64, includeDeleted, keysOnly bool) (int64, []*server.Event, error) {
 	// It's assumed that when there is a start key that that key exists.
 	if strings.HasSuffix(prefix, "/") {
 		// In the situation of a list start the startKey will not exist so set to ""
 		if prefix == startKey {
 			startKey = ""
 		}
-		prefix += "%"
+		prefix = escapeLike(prefix) + "%"
 	} else {
 		// Also if this isn't a list there is no reason to pass startKey
 		startKey = ""
+		prefix = escapeLike(prefix)
 	}
+
+	return s.listQuery(ctx, prefix, startKey, limit, revision, includeDeleted, keysOnly)
+}
+
+func (s *SQLLog) listQuery(ctx context.Context, prefix, startKey string, limit, revision int64, includeDeleted, keysOnly bool) (int64, []*server.Event, error) {
+	var (
+		rows *sql.Rows
+		err  error
+	)
 
 	if revision == 0 {
 		rows, err = s.d.ListCurrent(ctx, prefix, startKey, limit, includeDeleted, keysOnly)
@@ -596,7 +610,13 @@ func canSkipRevision(rev, skip int64, skipTime time.Time) bool {
 
 func (s *SQLLog) Count(ctx context.Context, prefix, startKey string, revision int64) (int64, int64, error) {
 	if strings.HasSuffix(prefix, "/") {
-		prefix += "%"
+		if prefix == startKey {
+			startKey = ""
+		}
+		prefix = escapeLike(prefix) + "%"
+	} else {
+		startKey = ""
+		prefix = escapeLike(prefix)
 	}
 
 	if revision == 0 {

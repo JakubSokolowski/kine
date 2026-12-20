@@ -20,6 +20,7 @@ type Log interface {
 	Start(ctx context.Context) error
 	CompactRevision(ctx context.Context) (int64, error)
 	CurrentRevision(ctx context.Context) (int64, error)
+	Get(ctx context.Context, key string, revision int64, includeDeletes, keysOnly bool) (int64, []*server.Event, error)
 	List(ctx context.Context, prefix, startKey string, limit, revision int64, includeDeletes, keysOnly bool) (int64, []*server.Event, error)
 	Count(ctx context.Context, prefix, startKey string, revision int64) (int64, int64, error)
 	After(ctx context.Context, prefix string, revision, limit int64) (int64, []*server.Event, error)
@@ -73,12 +74,9 @@ func (l *LogStructured) Get(ctx context.Context, key, rangeEnd string, limit, re
 }
 
 func (l *LogStructured) get(ctx context.Context, key, rangeEnd string, limit, revision int64, includeDeletes, keysOnly bool) (int64, *server.Event, error) {
-	rev, events, err := l.log.List(ctx, key, rangeEnd, limit, revision, includeDeletes, keysOnly)
+	rev, events, err := l.log.Get(ctx, key, revision, includeDeletes, keysOnly)
 	if err != nil {
 		return 0, nil, err
-	}
-	if revision != 0 {
-		rev = revision
 	}
 	if len(events) == 0 {
 		return rev, nil, nil
@@ -140,11 +138,17 @@ func (l *LogStructured) Delete(ctx context.Context, key string, revision int64) 
 	}
 
 	if event == nil {
+		if revision != 0 {
+			return rev, nil, false, nil
+		}
 		return rev, nil, true, nil
 	}
 
 	if event.Delete {
-		return rev, event.KV, true, nil
+		if revision != 0 {
+			return rev, nil, false, nil
+		}
+		return rev, nil, true, nil
 	}
 
 	if revision != 0 && event.KV.ModRevision != revision {
@@ -159,11 +163,16 @@ func (l *LogStructured) Delete(ctx context.Context, key string, revision int64) 
 
 	rev, err = l.log.Append(ctx, deleteEvent)
 	if err != nil {
-		// If error on Append we assume it's a UNIQUE constraint error, so we fetch the latest (if we can)
-		// and return that the delete failed
+		if !errors.Is(err, server.ErrKeyExists) {
+			return 0, nil, false, err
+		}
+		// UNIQUE constraint conflict: fetch latest state and report CAS delete failed.
 		latestRev, latestEvent, latestErr := l.get(ctx, key, "", 1, 0, true, false)
 		if latestErr != nil || latestEvent == nil {
 			return rev, event.KV, false, nil
+		}
+		if latestEvent.Delete {
+			return latestRev, nil, false, nil
 		}
 		return latestRev, latestEvent.KV, false, nil
 	}
@@ -181,16 +190,25 @@ func (l *LogStructured) List(ctx context.Context, prefix, startKey string, limit
 	}
 	if revision == 0 && len(events) == 0 {
 		// if no revision is requested and no events are returned, then
-		// get the current revision and relist.  Relist is required because
+		// get the current revision and relist. Relist is required because
 		// between now and getting the current revision something could have
-		// been created.
+		// been created. Retry once if compaction raced ahead of currentRev.
+		for attempt := 0; attempt < 2; attempt++ {
+			currentRev, err := l.log.CurrentRevision(ctx)
+			if err != nil {
+				return currentRev, nil, err
+			}
+			rev, kvs, err := l.List(ctx, prefix, startKey, limit, currentRev, keysOnly)
+			if errors.Is(err, server.ErrCompacted) {
+				continue
+			}
+			return rev, kvs, err
+		}
 		currentRev, err := l.log.CurrentRevision(ctx)
 		if err != nil {
 			return currentRev, nil, err
 		}
-		return l.List(ctx, prefix, startKey, limit, currentRev, keysOnly)
-	} else if revision != 0 {
-		rev = revision
+		return currentRev, nil, nil
 	}
 
 	kvs := make([]*server.KeyValue, 0, len(events))
@@ -256,6 +274,9 @@ func (l *LogStructured) Update(ctx context.Context, key string, value []byte, re
 
 	rev, err = l.log.Append(ctx, updateEvent)
 	if err != nil {
+		if !errors.Is(err, server.ErrKeyExists) {
+			return 0, nil, false, err
+		}
 		rev, event, err := l.get(ctx, key, "", 1, 0, false, false)
 		if event == nil {
 			return rev, nil, false, err
@@ -362,7 +383,7 @@ func (l *LogStructured) ttlEvents(ctx context.Context) chan *server.Event {
 				}
 			}
 
-			_, events, err = l.log.List(ctx, "/", events[len(events)-1].KV.Key, 1000, rev, false, false)
+			_, events, err = l.log.List(ctx, "/", events[len(events)-1].KV.Key+"\x00", 1000, rev, false, false)
 		}
 
 		wr := l.Watch(ctx, "/", rev)

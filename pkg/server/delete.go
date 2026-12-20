@@ -34,6 +34,7 @@ func (l *LimitedServer) delete(ctx context.Context, key string, revision int64) 
 	}
 
 	if !ok {
+		kvs := toKVs(kv)
 		return &etcdserverpb.TxnResponse{
 			Header: txnHeader(rev),
 			Responses: []*etcdserverpb.ResponseOp{
@@ -41,14 +42,19 @@ func (l *LimitedServer) delete(ctx context.Context, key string, revision int64) 
 					Response: &etcdserverpb.ResponseOp_ResponseRange{
 						ResponseRange: &etcdserverpb.RangeResponse{
 							Header: txnHeader(rev),
-							Kvs:    toKVs(kv),
-							Count:  1,
+							Kvs:    kvs,
+							Count:  int64(len(kvs)),
 						},
 					},
 				},
 			},
 			Succeeded: false,
 		}, nil
+	}
+
+	var deleted int64
+	if kv != nil {
+		deleted = 1
 	}
 
 	return &etcdserverpb.TxnResponse{
@@ -58,6 +64,7 @@ func (l *LimitedServer) delete(ctx context.Context, key string, revision int64) 
 				Response: &etcdserverpb.ResponseOp_ResponseDeleteRange{
 					ResponseDeleteRange: &etcdserverpb.DeleteRangeResponse{
 						Header:  txnHeader(rev),
+						Deleted: deleted,
 						PrevKvs: toKVs(kv),
 					},
 				},

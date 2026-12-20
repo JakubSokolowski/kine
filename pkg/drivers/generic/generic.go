@@ -49,7 +49,7 @@ var (
 				SELECT MAX(mkv.id) AS id
 				FROM kine AS mkv
 				WHERE
-					mkv.name LIKE ?
+					mkv.name LIKE ? ESCAPE '\'
 					%%s
 				GROUP BY mkv.name) AS maxkv
 				ON maxkv.id = kv.id
@@ -80,14 +80,20 @@ type Generic struct {
 	LockWrites              bool
 	LastInsertID            bool
 	DB                      *sql.DB
-	GetCurrentSQL           string
-	GetCurrentValSQL        string
-	ListRevisionStartSQL    string
-	ListRevisionStartValSQL string
-	GetRevisionAfterSQL     string
-	GetRevisionAfterValSQL  string
-	CountCurrentSQL         string
-	CountRevisionSQL        string
+	GetCurrentSQL                string
+	GetCurrentValSQL             string
+	GetCurrentInclusiveSQL       string
+	GetCurrentValInclusiveSQL    string
+	ListRevisionStartSQL         string
+	ListRevisionStartValSQL      string
+	GetRevisionAfterSQL          string
+	GetRevisionAfterValSQL       string
+	GetRevisionAfterInclusiveSQL string
+	GetRevisionAfterValInclSQL   string
+	CountCurrentSQL              string
+	CountCurrentInclusiveSQL     string
+	CountRevisionSQL             string
+	CountRevisionInclusiveSQL    string
 	AfterOldValSQL          string
 	DeleteSQL               string
 	CompactSQL              string
@@ -215,12 +221,16 @@ func Open(ctx context.Context, wg *sync.WaitGroup, driverName, dataSourceName st
 	return &Generic{
 		DB: db,
 
-		GetCurrentSQL:           q(fmt.Sprintf(listSQL, "AND mkv.name > ?"), paramCharacter, numbered),
-		GetCurrentValSQL:        q(fmt.Sprintf(listValSQL, "AND mkv.name > ?"), paramCharacter, numbered),
-		ListRevisionStartSQL:    q(fmt.Sprintf(listSQL, "AND mkv.id <= ?"), paramCharacter, numbered),
-		ListRevisionStartValSQL: q(fmt.Sprintf(listValSQL, "AND mkv.id <= ?"), paramCharacter, numbered),
-		GetRevisionAfterSQL:     q(fmt.Sprintf(listSQL, "AND mkv.name > ? AND mkv.id <= ?"), paramCharacter, numbered),
-		GetRevisionAfterValSQL:  q(fmt.Sprintf(listValSQL, "AND mkv.name > ? AND mkv.id <= ?"), paramCharacter, numbered),
+		GetCurrentSQL:                q(fmt.Sprintf(listSQL, "AND mkv.name > ?"), paramCharacter, numbered),
+		GetCurrentValSQL:             q(fmt.Sprintf(listValSQL, "AND mkv.name > ?"), paramCharacter, numbered),
+		GetCurrentInclusiveSQL:       q(fmt.Sprintf(listSQL, "AND mkv.name >= ?"), paramCharacter, numbered),
+		GetCurrentValInclusiveSQL:    q(fmt.Sprintf(listValSQL, "AND mkv.name >= ?"), paramCharacter, numbered),
+		ListRevisionStartSQL:         q(fmt.Sprintf(listSQL, "AND mkv.id <= ?"), paramCharacter, numbered),
+		ListRevisionStartValSQL:      q(fmt.Sprintf(listValSQL, "AND mkv.id <= ?"), paramCharacter, numbered),
+		GetRevisionAfterSQL:          q(fmt.Sprintf(listSQL, "AND mkv.name > ? AND mkv.id <= ?"), paramCharacter, numbered),
+		GetRevisionAfterValSQL:       q(fmt.Sprintf(listValSQL, "AND mkv.name > ? AND mkv.id <= ?"), paramCharacter, numbered),
+		GetRevisionAfterInclusiveSQL: q(fmt.Sprintf(listSQL, "AND mkv.name >= ? AND mkv.id <= ?"), paramCharacter, numbered),
+		GetRevisionAfterValInclSQL:   q(fmt.Sprintf(listValSQL, "AND mkv.name >= ? AND mkv.id <= ?"), paramCharacter, numbered),
 
 		CountCurrentSQL: q(fmt.Sprintf(`
 			SELECT (%s), COUNT(c.theid)
@@ -228,17 +238,29 @@ func Open(ctx context.Context, wg *sync.WaitGroup, driverName, dataSourceName st
 				%s
 			) c`, revSQL, fmt.Sprintf(listSQL, "AND mkv.name > ?")), paramCharacter, numbered),
 
+		CountCurrentInclusiveSQL: q(fmt.Sprintf(`
+			SELECT (%s), COUNT(c.theid)
+			FROM (
+				%s
+			) c`, revSQL, fmt.Sprintf(listSQL, "AND mkv.name >= ?")), paramCharacter, numbered),
+
 		CountRevisionSQL: q(fmt.Sprintf(`
 			SELECT (%s), COUNT(c.theid)
 			FROM (
 				%s
 			) c`, revSQL, fmt.Sprintf(listSQL, "AND mkv.name > ? AND mkv.id <= ?")), paramCharacter, numbered),
 
+		CountRevisionInclusiveSQL: q(fmt.Sprintf(`
+			SELECT (%s), COUNT(c.theid)
+			FROM (
+				%s
+			) c`, revSQL, fmt.Sprintf(listSQL, "AND mkv.name >= ? AND mkv.id <= ?")), paramCharacter, numbered),
+
 		AfterOldValSQL: q(fmt.Sprintf(`
 			SELECT (%s), (%s), %s
 			FROM kine AS kv
 			WHERE
-				kv.name LIKE ? AND
+				kv.name LIKE ? ESCAPE '\' AND
 				kv.id > ?
 			ORDER BY kv.id ASC`, revSQL, compactRevSQL, withOldVal), paramCharacter, numbered),
 
@@ -341,22 +363,42 @@ func (d *Generic) DeleteRevision(ctx context.Context, revision int64) error {
 	return err
 }
 
+func splitStartKey(startKey string) (string, bool) {
+	if startKey == "" {
+		return "", false
+	}
+	if strings.HasSuffix(startKey, "\x00") {
+		return strings.TrimRight(startKey, "\x00"), false
+	}
+	return startKey, true
+}
+
 func (d *Generic) ListCurrent(ctx context.Context, prefix, startKey string, limit int64, includeDeleted, keysOnly bool) (*sql.Rows, error) {
+	key, inclusive := splitStartKey(startKey)
 	var sql string
-	if keysOnly {
-		sql = d.GetCurrentSQL
+	if inclusive {
+		if keysOnly {
+			sql = d.GetCurrentInclusiveSQL
+		} else {
+			sql = d.GetCurrentValInclusiveSQL
+		}
 	} else {
-		sql = d.GetCurrentValSQL
+		if keysOnly {
+			sql = d.GetCurrentSQL
+		} else {
+			sql = d.GetCurrentValSQL
+		}
 	}
 	if limit > 0 {
 		sql = fmt.Sprintf("%s LIMIT %d", sql, limit)
 	}
-	return d.query(ctx, sql, prefix, startKey, includeDeleted)
+	return d.query(ctx, sql, prefix, key, includeDeleted)
 }
 
 func (d *Generic) List(ctx context.Context, prefix, startKey string, limit, revision int64, includeDeleted, keysOnly bool) (*sql.Rows, error) {
+	key, inclusive := splitStartKey(startKey)
 	var sql string
-	if startKey == "" {
+	if key == "" {
 		if keysOnly {
 			sql = d.ListRevisionStartSQL
 		} else {
@@ -368,15 +410,23 @@ func (d *Generic) List(ctx context.Context, prefix, startKey string, limit, revi
 		return d.query(ctx, sql, prefix, revision, includeDeleted)
 	}
 
-	if keysOnly {
-		sql = d.GetRevisionAfterSQL
+	if inclusive {
+		if keysOnly {
+			sql = d.GetRevisionAfterInclusiveSQL
+		} else {
+			sql = d.GetRevisionAfterValInclSQL
+		}
 	} else {
-		sql = d.GetRevisionAfterValSQL
+		if keysOnly {
+			sql = d.GetRevisionAfterSQL
+		} else {
+			sql = d.GetRevisionAfterValSQL
+		}
 	}
 	if limit > 0 {
 		sql = fmt.Sprintf("%s LIMIT %d", sql, limit)
 	}
-	return d.query(ctx, sql, prefix, startKey, revision, includeDeleted)
+	return d.query(ctx, sql, prefix, key, revision, includeDeleted)
 }
 
 func (d *Generic) CountCurrent(ctx context.Context, prefix, startKey string) (int64, int64, error) {
@@ -385,7 +435,12 @@ func (d *Generic) CountCurrent(ctx context.Context, prefix, startKey string) (in
 		id  int64
 	)
 
-	row := d.queryRow(ctx, d.CountCurrentSQL, prefix, startKey, false)
+	key, inclusive := splitStartKey(startKey)
+	query := d.CountCurrentSQL
+	if inclusive {
+		query = d.CountCurrentInclusiveSQL
+	}
+	row := d.queryRow(ctx, query, prefix, key, false)
 	err := row.Scan(&rev, &id)
 	return rev.Int64, id, err
 }
@@ -396,7 +451,12 @@ func (d *Generic) Count(ctx context.Context, prefix, startKey string, revision i
 		id  int64
 	)
 
-	row := d.queryRow(ctx, d.CountRevisionSQL, prefix, startKey, revision, false)
+	key, inclusive := splitStartKey(startKey)
+	query := d.CountRevisionSQL
+	if inclusive {
+		query = d.CountRevisionInclusiveSQL
+	}
+	row := d.queryRow(ctx, query, prefix, key, revision, false)
 	err := row.Scan(&rev, &id)
 	return rev.Int64, id, err
 }
