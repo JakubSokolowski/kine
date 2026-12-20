@@ -1411,16 +1411,23 @@ async function watchWorker(watcherIdx: number): Promise<void> {
 
     if (isQuietLivenessProbe && !closed) {
       // Bounded liveness: an idle watch with progress_notify must emit a progress response within 1.8s
-      // unless a disruptive fault is actively affecting the watched node or Postgres.
+      // unless a disruptive fault affected the watched node or Postgres during the window.
       const startMs = Date.now();
       const timeoutMs = 1800;
       let attempts = 0;
       let satisfied = false;
+      let faultObservedDuringWindow = false;
       while (Date.now() - startMs < timeoutMs) {
         attempts += 1;
         if (closed || streamErrored || progressCount > 0) {
           satisfied = true;
           break;
+        }
+        if (!faultObservedDuringWindow && attempts % 6 === 1) {
+          const fs = await sdk.faultState();
+          if (shouldPostponeWatchLiveness(node.addr, fs).postpone) {
+            faultObservedDuringWindow = true;
+          }
         }
         await sleep(50);
       }
@@ -1428,7 +1435,7 @@ async function watchWorker(watcherIdx: number): Promise<void> {
         if (progressCount > 0) {
           sdk.always("watch_idle_progress_liveness", true);
         }
-      } else {
+      } else if (!faultObservedDuringWindow) {
         const fs = await sdk.faultState();
         const decision = shouldPostponeWatchLiveness(node.addr, fs);
         if (!decision.postpone) {

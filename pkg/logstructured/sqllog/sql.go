@@ -496,9 +496,10 @@ func (s *SQLLog) poll(result chan interface{}, pollStart int64) {
 	s.currentRev = pollStart
 
 	var (
-		skip        int64
-		skipTime    time.Time
-		waitForMore = true
+		skip            int64
+		skipTime        time.Time
+		waitForMore     = true
+		pendingProgress = false
 	)
 
 	wait := time.NewTicker(time.Second)
@@ -506,23 +507,30 @@ func (s *SQLLog) poll(result chan interface{}, pollStart int64) {
 	defer close(result)
 
 	for {
-		wantProgress := false
 		if waitForMore {
-			select {
-			case <-s.ctx.Done():
-				return
-			case check := <-s.notify:
-				if check <= s.currentRev {
-					continue
+			if pendingProgress {
+				select {
+				case <-s.ctx.Done():
+					return
+				case <-time.After(100 * time.Millisecond):
 				}
-			case <-s.progressReq:
-				wantProgress = true
-			case <-wait.C:
+			} else {
+				select {
+				case <-s.ctx.Done():
+					return
+				case check := <-s.notify:
+					if check <= s.currentRev {
+						continue
+					}
+				case <-s.progressReq:
+					pendingProgress = true
+				case <-wait.C:
+				}
 			}
 		} else {
 			select {
 			case <-s.progressReq:
-				wantProgress = true
+				pendingProgress = true
 			default:
 			}
 		}
@@ -545,11 +553,12 @@ func (s *SQLLog) poll(result chan interface{}, pollStart int64) {
 		logrus.Tracef("POLL AFTER %d, limit=%d, events=%d", s.currentRev, s.pollBatchSize, len(events))
 
 		if len(events) == 0 {
-			if wantProgress && s.currentRev > 0 {
+			if pendingProgress && s.currentRev > 0 {
 				result <- []*server.Event{{
 					Progress: true,
 					KV:       &server.KeyValue{ModRevision: s.currentRev},
 				}}
+				pendingProgress = false
 			}
 			continue
 		}
@@ -625,11 +634,12 @@ func (s *SQLLog) poll(result chan interface{}, pollStart int64) {
 				result <- sequential
 			}
 		}
-		if wantProgress && s.currentRev > 0 {
+		if pendingProgress && s.currentRev > 0 {
 			result <- []*server.Event{{
 				Progress: true,
 				KV:       &server.KeyValue{ModRevision: s.currentRev},
 			}}
+			pendingProgress = false
 		}
 	}
 }
