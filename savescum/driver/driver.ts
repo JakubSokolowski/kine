@@ -8,9 +8,19 @@ import {
   BASE_TRANSIENT_PATTERNS,
   classifyKeyMismatchSignature,
   classifyRpcError,
+  consumePendingDelete,
+  consumePendingUpdate,
+  createOwnedKey,
+  hasPendingDeleteForCurrentRev,
   prefixRangeEnd,
+  pruneSupersededPendingOps,
+  reconcileDeleteCountZero,
+  recordTimedOutCreate,
+  recordTimedOutDelete,
+  recordTimedOutUpdate,
   serviceNameFromAddr,
   shouldPostponeWatchLiveness,
+  type OwnedKey,
 } from "./oracle.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -197,19 +207,6 @@ function checkKvMetadata(op: string, nodeAddr: string, kv: any, headerRev: numbe
       modRev,
     });
   }
-}
-
-type KeyState = "absent" | "present" | "deleted" | "uncertain";
-
-interface OwnedKey {
-  key: string;
-  state: KeyState;
-  value: string;
-  modRev: number;
-  createRev: number;
-  staleRev: number;
-  hasLease: boolean;
-  pendingCreateValues: Set<string>;
 }
 
 // Clean namespaces without SQL LIKE wildcards (`%`, `_`) so owned-key CAS, durability,
@@ -429,16 +426,7 @@ async function kvWorker(workerId: number): Promise<void> {
   const ownedKeys: OwnedKey[] = [];
   for (const ns of OWNED_NAMESPACES) {
     for (let j = 0; j < 2; j++) {
-      ownedKeys.push({
-        key: `${ns}w${workerId}-k${j}`,
-        state: "absent",
-        value: "",
-        modRev: 0,
-        createRev: 0,
-        staleRev: 0,
-        hasLease: false,
-        pendingCreateValues: new Set<string>(),
-      });
+      ownedKeys.push(createOwnedKey(`${ns}w${workerId}-k${j}`));
     }
   }
 
@@ -511,8 +499,7 @@ async function kvWorker(workerId: number): Promise<void> {
       const res = await unaryCall<any>(node.kv, "Txn", buildCreateTxn(entry.key, val, leaseId));
       if (!res.ok) {
         await checkRpcError("TxnCreate", node.addr, res.err);
-        entry.pendingCreateValues.add(val);
-        entry.state = "uncertain";
+        recordTimedOutCreate(entry, val);
         continue;
       }
 
@@ -520,12 +507,17 @@ async function kvWorker(workerId: number): Promise<void> {
       if (res.resp?.succeeded) {
         noteRevision(rev, true);
         if (entry.state === "present" && !entry.hasLease) {
-          sdk.always("cas_create_exclusive", false, {
-            key: entry.key,
-            prevModRev: entry.modRev,
-            newRev: rev,
-            node: node.addr,
-          });
+          if (consumePendingDelete(entry)) {
+            // Earlier timed-out delete committed before this create ran.
+            sdk.always("cas_create_exclusive", true);
+          } else {
+            sdk.always("cas_create_exclusive", false, {
+              key: entry.key,
+              prevModRev: entry.modRev,
+              newRev: rev,
+              node: node.addr,
+            });
+          }
         } else {
           sdk.always("cas_create_exclusive", true);
         }
@@ -536,6 +528,7 @@ async function kvWorker(workerId: number): Promise<void> {
         entry.modRev = rev;
         entry.createRev = rev;
         entry.hasLease = leaseId > 0;
+        pruneSupersededPendingOps(entry, rev);
         sdk.reachable("create_succeeded");
 
         if (!entry.hasLease) {
@@ -544,14 +537,22 @@ async function kvWorker(workerId: number): Promise<void> {
           if (gres.ok) {
             const grev = checkHeaderRevision("GetAfterCreate", readNode.addr, gres.resp?.header, rev);
             const kvs = gres.resp?.kvs ?? [];
-            sdk.always("create_write_durable_readable", kvs.length === 1, {
-              key: entry.key,
-              createRev: rev,
-              readHeaderRev: grev,
-              foundCount: kvs.length,
-              writeNode: node.addr,
-              readNode: readNode.addr,
-            });
+            if (kvs.length === 0 && entry.pendingUnconditionalDeletes > 0) {
+              // Delayed unconditional delete committed between TxnCreate and GetAfterCreate.
+              consumePendingDelete(entry);
+              entry.state = "deleted";
+              entry.value = "";
+              entry.hasLease = false;
+            } else {
+              sdk.always("create_write_durable_readable", kvs.length === 1, {
+                key: entry.key,
+                createRev: rev,
+                readHeaderRev: grev,
+                foundCount: kvs.length,
+                writeNode: node.addr,
+                readNode: readNode.addr,
+              });
+            }
             if (kvs.length === 1) {
               checkKvMetadata("GetAfterCreate", readNode.addr, kvs[0], grev);
               const gotVal = bufToStr(kvs[0].value);
@@ -590,11 +591,17 @@ async function kvWorker(workerId: number): Promise<void> {
       if (countOnly) {
         const count = toNum(res.resp?.count);
         if (entry.state === "present" && !entry.hasLease) {
-          sdk.always("count_only_matches_present_key", count === 1, {
-            key: entry.key,
-            count,
-            expectedModRev: entry.modRev,
-          });
+          if (count === 0 && consumePendingDelete(entry)) {
+            entry.state = "deleted";
+            entry.value = "";
+            entry.hasLease = false;
+          } else {
+            sdk.always("count_only_matches_present_key", count === 1, {
+              key: entry.key,
+              count,
+              expectedModRev: entry.modRev,
+            });
+          }
         }
         continue;
       }
@@ -622,48 +629,97 @@ async function kvWorker(workerId: number): Promise<void> {
           });
         } else {
           const gotVal = bufToStr(kvs[0].value);
+          const gotModRev = toNum(kvs[0].mod_revision);
+          const gotCreateRev = toNum(kvs[0].create_revision);
+          const gotHasLease = toNum(kvs[0].lease) > 0;
           if (entry.state === "present" && !entry.hasLease) {
-            sdk.always("owned_get_value_consistent", gotVal === entry.value, {
-              key: entry.key,
-              expected: entry.value,
-              got: gotVal,
-              modRev: toNum(kvs[0].mod_revision),
-              expectedModRev: entry.modRev,
-            });
-          } else if (entry.state === "absent" && entry.pendingCreateValues.has(gotVal)) {
+            if (gotVal === entry.value) {
+              sdk.always("owned_get_value_consistent", true, {
+                key: entry.key,
+                expected: entry.value,
+                got: gotVal,
+                modRev: gotModRev,
+                expectedModRev: entry.modRev,
+              });
+            } else if (consumePendingUpdate(entry, gotVal, gotModRev)) {
+              // Delayed in-flight CAS update from an earlier timed-out RPC committed after an intermediate read.
+              entry.staleRev = entry.modRev;
+              entry.value = gotVal;
+              entry.modRev = gotModRev;
+              entry.createRev = gotCreateRev;
+              entry.hasLease = gotHasLease;
+              pruneSupersededPendingOps(entry, gotModRev);
+            } else if (hasPendingDeleteForCurrentRev(entry) && entry.pendingCreateValues.has(gotVal)) {
+              // Delayed delete committed followed by a delayed create.
+              consumePendingDelete(entry);
+              entry.pendingCreateValues.delete(gotVal);
+              entry.staleRev = entry.modRev;
+              entry.value = gotVal;
+              entry.modRev = gotModRev;
+              entry.createRev = gotCreateRev;
+              entry.hasLease = gotHasLease;
+              pruneSupersededPendingOps(entry, gotModRev);
+            } else {
+              sdk.always("owned_get_value_consistent", false, {
+                key: entry.key,
+                expected: entry.value,
+                got: gotVal,
+                modRev: gotModRev,
+                expectedModRev: entry.modRev,
+              });
+            }
+          } else if (
+            (entry.state === "absent" || entry.state === "deleted") &&
+            entry.pendingCreateValues.has(gotVal)
+          ) {
             // Delayed in-flight create from an earlier timed-out RPC committed after an intermediate empty read.
             entry.pendingCreateValues.delete(gotVal);
             entry.state = "present";
             entry.value = gotVal;
-            entry.modRev = toNum(kvs[0].mod_revision);
-            entry.createRev = toNum(kvs[0].create_revision);
+            entry.modRev = gotModRev;
+            entry.createRev = gotCreateRev;
+            entry.hasLease = gotHasLease;
+            pruneSupersededPendingOps(entry, gotModRev);
           } else if (entry.state === "absent" || entry.state === "deleted") {
             sdk.always("deleted_or_absent_key_not_resurrected", false, {
               key: entry.key,
               expectedState: entry.state,
-              gotModRev: toNum(kvs[0].mod_revision),
+              gotModRev,
               gotVal,
             });
           }
           if (entry.state === "uncertain") {
+            entry.pendingCreateValues.delete(gotVal);
             entry.state = "present";
             entry.value = gotVal;
-            entry.modRev = toNum(kvs[0].mod_revision);
-            entry.createRev = toNum(kvs[0].create_revision);
+            entry.modRev = gotModRev;
+            entry.createRev = gotCreateRev;
+            entry.hasLease = gotHasLease;
+            pruneSupersededPendingOps(entry, gotModRev);
           }
         }
       } else if (kvs.length === 0) {
         if (entry.state === "present" && !entry.hasLease) {
-          sdk.always("durable_key_not_lost", false, {
-            key: entry.key,
-            expectedModRev: entry.modRev,
-            readHeaderRev: rev,
-            node: node.addr,
-          });
+          if (consumePendingDelete(entry)) {
+            sdk.always("durable_key_not_lost", true);
+            entry.state = "deleted";
+            entry.value = "";
+            entry.hasLease = false;
+          } else {
+            sdk.always("durable_key_not_lost", false, {
+              key: entry.key,
+              expectedModRev: entry.modRev,
+              readHeaderRev: rev,
+              node: node.addr,
+            });
+          }
         } else {
           sdk.always("durable_key_not_lost", true);
         }
         if (entry.state === "uncertain" || entry.hasLease) {
+          if (entry.state === "uncertain") {
+            consumePendingDelete(entry);
+          }
           entry.state = "absent";
           entry.hasLease = false;
         }
@@ -674,15 +730,16 @@ async function kvWorker(workerId: number): Promise<void> {
         continue;
       }
       const newVal = nextValue(`upd${workerId}`);
+      const expectedModRev = entry.modRev;
       const revBefore = maxCommittedRev;
       const res = await unaryCall<any>(
         node.kv,
         "Txn",
-        buildUpdateTxn(entry.key, entry.modRev, newVal, 0)
+        buildUpdateTxn(entry.key, expectedModRev, newVal, 0)
       );
       if (!res.ok) {
         await checkRpcError("TxnUpdate", node.addr, res.err);
-        entry.state = "uncertain";
+        recordTimedOutUpdate(entry, expectedModRev, newVal);
         continue;
       }
       const rev = checkHeaderRevision("TxnUpdate", node.addr, res.resp?.header, revBefore);
@@ -692,19 +749,39 @@ async function kvWorker(workerId: number): Promise<void> {
         entry.modRev = rev;
         entry.value = newVal;
         entry.hasLease = false;
+        pruneSupersededPendingOps(entry, rev);
         sdk.reachable("update_succeeded");
       } else {
         if (!entry.hasLease) {
           const failRange = res.resp?.responses?.[0]?.response_range;
-          sdk.always("owned_cas_update_succeeds_when_current", false, {
-            key: entry.key,
-            expectedModRev: entry.modRev,
-            headerRev: rev,
-            actualCount: failRange?.kvs?.length ?? 0,
-            actualModRev: toNum(failRange?.kvs?.[0]?.mod_revision),
-          });
+          const failKvs = failRange?.kvs ?? [];
+          const actualCount = failKvs.length;
+          const actualModRev = toNum(failKvs[0]?.mod_revision);
+          const actualVal = actualCount > 0 ? bufToStr(failKvs[0]?.value) : "";
+          if (actualCount === 0 && consumePendingDelete(entry)) {
+            entry.state = "deleted";
+            entry.value = "";
+            entry.hasLease = false;
+          } else if (actualCount === 1 && consumePendingUpdate(entry, actualVal, actualModRev)) {
+            entry.staleRev = entry.modRev;
+            entry.value = actualVal;
+            entry.modRev = actualModRev;
+            entry.createRev = toNum(failKvs[0]?.create_revision);
+            entry.hasLease = toNum(failKvs[0]?.lease) > 0;
+            pruneSupersededPendingOps(entry, actualModRev);
+          } else {
+            sdk.always("owned_cas_update_succeeds_when_current", false, {
+              key: entry.key,
+              expectedModRev: entry.modRev,
+              headerRev: rev,
+              actualCount,
+              actualModRev,
+            });
+            entry.state = "uncertain";
+          }
+        } else {
+          entry.state = "uncertain";
         }
-        entry.state = "uncertain";
       }
     } else if (action === "owned_delete") {
       const entry = sdk.drawChoice(ownedKeys);
@@ -712,6 +789,7 @@ async function kvWorker(workerId: number): Promise<void> {
         continue;
       }
       const useCas = entry.modRev > 0 && sdk.drawBool(0.65);
+      const casModRev = useCas ? entry.modRev : null;
       const wasPresent = entry.state === "present" && !entry.hasLease;
       const wasDeleted = entry.state === "deleted";
       const revBefore = maxCommittedRev;
@@ -721,7 +799,7 @@ async function kvWorker(workerId: number): Promise<void> {
       const res = await unaryCall<any>(node.kv, "Txn", req);
       if (!res.ok) {
         await checkRpcError("TxnDelete", node.addr, res.err);
-        entry.state = "uncertain";
+        recordTimedOutDelete(entry, casModRev);
         continue;
       }
       const rev = checkHeaderRevision("TxnDelete", node.addr, res.resp?.header, revBefore);
@@ -739,19 +817,21 @@ async function kvWorker(workerId: number): Promise<void> {
           ?.response_delete_range;
         if (wasPresent && delResp) {
           const deletedCount = toNum(delResp.deleted);
-          sdk.always("delete_response_deleted_count", deletedCount === 1, {
-            key: entry.key,
-            deletedCount,
-            useCas,
-            headerRev: rev,
-          });
+          if (!reconcileDeleteCountZero(entry, useCas, deletedCount)) {
+            sdk.always("delete_response_deleted_count", deletedCount === 1, {
+              key: entry.key,
+              deletedCount,
+              useCas,
+              headerRev: rev,
+            });
+          }
         }
         entry.staleRev = entry.modRev;
         entry.modRev = rev;
         entry.state = "deleted";
         entry.value = "";
         entry.hasLease = false;
-        entry.pendingCreateValues.clear();
+        pruneSupersededPendingOps(entry, rev);
         sdk.reachable("delete_succeeded");
       } else {
         if (wasDeleted && useCas) {
@@ -763,6 +843,16 @@ async function kvWorker(workerId: number): Promise<void> {
             returnedKvs: failKvs.length,
             headerRev: rev,
           });
+        } else if (wasPresent && useCas) {
+          const failRange = res.resp?.responses?.[0]?.response_range;
+          const failKvs = failRange?.kvs ?? [];
+          if (failKvs.length === 0 && consumePendingDelete(entry)) {
+            entry.state = "deleted";
+            entry.value = "";
+            entry.hasLease = false;
+          } else {
+            entry.state = "uncertain";
+          }
         }
       }
     } else if (action === "owned_stale_cas") {
@@ -1151,6 +1241,7 @@ async function kvWorker(workerId: number): Promise<void> {
               owned.key.startsWith(prefix) &&
               owned.state === "present" &&
               !owned.hasLease &&
+              !hasPendingDeleteForCurrentRev(owned) &&
               owned.createRev > 0 &&
               owned.createRev <= revBefore
             ) {

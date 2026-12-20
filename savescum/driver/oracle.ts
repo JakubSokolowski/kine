@@ -253,3 +253,156 @@ export function prefixRangeEnd(prefix: string): Buffer {
   }
   return Buffer.from([0]);
 }
+
+export type OwnedKeyState = "absent" | "present" | "deleted" | "uncertain";
+
+export interface OwnedKey {
+  key: string;
+  state: OwnedKeyState;
+  value: string;
+  modRev: number;
+  createRev: number;
+  staleRev: number;
+  hasLease: boolean;
+  /** Values from timed-out Create RPCs that may still commit after an intermediate read. */
+  pendingCreateValues: Set<string>;
+  /**
+   * Timed-out CAS Update RPCs indexed by target modRev -> possible new values.
+   * Postgres UNIQUE(name, prev_revision) prevents a timed-out update on rev R from
+   * committing once the key advances past R.
+   */
+  pendingUpdates: Map<number, Set<string>>;
+  /**
+   * Timed-out CAS Delete RPCs targeting specific modRevs.
+   * Like CAS updates, a timed-out CAS delete on rev R can only commit while modRev === R.
+   */
+  pendingDeleteRevs: Set<number>;
+  /**
+   * Count of timed-out unconditional Delete RPCs (useCas=false) that may still be in flight.
+   * Because unconditional deletes carry no MOD guard, a delayed RPC can delete whichever live
+   * revision exists when it reaches Kine/Postgres.
+   */
+  pendingUnconditionalDeletes: number;
+}
+
+export function createOwnedKey(key: string): OwnedKey {
+  return {
+    key,
+    state: "absent",
+    value: "",
+    modRev: 0,
+    createRev: 0,
+    staleRev: 0,
+    hasLease: false,
+    pendingCreateValues: new Set<string>(),
+    pendingUpdates: new Map<number, Set<string>>(),
+    pendingDeleteRevs: new Set<number>(),
+    pendingUnconditionalDeletes: 0,
+  };
+}
+
+export function hasPendingDeleteForCurrentRev(entry: OwnedKey): boolean {
+  return (
+    entry.pendingUnconditionalDeletes > 0 ||
+    (entry.modRev > 0 && entry.pendingDeleteRevs.has(entry.modRev))
+  );
+}
+
+export function recordTimedOutCreate(entry: OwnedKey, value: string): void {
+  entry.pendingCreateValues.add(value);
+  entry.state = "uncertain";
+}
+
+export function recordTimedOutUpdate(entry: OwnedKey, expectedModRev: number, value: string): void {
+  if (expectedModRev > 0) {
+    let vals = entry.pendingUpdates.get(expectedModRev);
+    if (!vals) {
+      vals = new Set<string>();
+      entry.pendingUpdates.set(expectedModRev, vals);
+    }
+    vals.add(value);
+  }
+  entry.state = "uncertain";
+}
+
+export function recordTimedOutDelete(entry: OwnedKey, casModRev: number | null): void {
+  if (casModRev !== null && casModRev > 0) {
+    entry.pendingDeleteRevs.add(casModRev);
+  } else {
+    entry.pendingUnconditionalDeletes += 1;
+  }
+  entry.state = "uncertain";
+}
+
+/**
+ * Drops revision-pinned pending ops whose target revision is strictly older than currentModRev.
+ * Leaves pending ops targeting currentModRev itself (and unconditional deletes) intact because
+ * an intermediate read can observe currentModRev before a delayed TCP retransmit commits.
+ */
+export function pruneSupersededPendingOps(entry: OwnedKey, currentModRev: number): void {
+  for (const rev of entry.pendingDeleteRevs) {
+    if (rev < currentModRev) {
+      entry.pendingDeleteRevs.delete(rev);
+    }
+  }
+  for (const rev of entry.pendingUpdates.keys()) {
+    if (rev < currentModRev) {
+      entry.pendingUpdates.delete(rev);
+    }
+  }
+}
+
+/**
+ * Consumes one pending delete that explains an unexpected deletion of `entry` at `entry.modRev`.
+ * Returns true if a matching pending delete was present and consumed.
+ */
+export function consumePendingDelete(entry: OwnedKey): boolean {
+  if (entry.modRev > 0 && entry.pendingDeleteRevs.has(entry.modRev)) {
+    entry.pendingDeleteRevs.delete(entry.modRev);
+    return true;
+  }
+  if (entry.pendingUnconditionalDeletes > 0) {
+    entry.pendingUnconditionalDeletes -= 1;
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Checks whether an observed value/modRev matches a timed-out CAS update targeting `entry.modRev`,
+ * and if so consumes that pending update.
+ */
+export function consumePendingUpdate(
+  entry: OwnedKey,
+  observedVal: string,
+  observedModRev: number
+): boolean {
+  if (entry.modRev <= 0 || observedModRev <= entry.modRev) {
+    return false;
+  }
+  const vals = entry.pendingUpdates.get(entry.modRev);
+  if (!vals || !vals.has(observedVal)) {
+    return false;
+  }
+  vals.delete(observedVal);
+  if (vals.size === 0) {
+    entry.pendingUpdates.delete(entry.modRev);
+  }
+  return true;
+}
+
+/**
+ * Evaluates a succeeded Delete response for an entry believed to be present without a lease.
+ * Returns whether `deletedCount === 0` is explained by an earlier timed-out delete committing first.
+ * Note: a CAS delete (useCas=true) with succeeded=true must ALWAYS report deletedCount=1.
+ */
+export function reconcileDeleteCountZero(
+  entry: OwnedKey,
+  useCas: boolean,
+  deletedCount: number
+): boolean {
+  if (deletedCount !== 0 || useCas) {
+    return false;
+  }
+  return consumePendingDelete(entry);
+}
