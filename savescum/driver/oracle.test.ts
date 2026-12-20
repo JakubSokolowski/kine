@@ -120,6 +120,7 @@ describe("shouldPostponeWatchLiveness", () => {
   it("postpones when fault telemetry is unavailable or disruptive fault is active", () => {
     assert.equal(shouldPostponeWatchLiveness("kine1:2379", mockFaultState({ available: false })).postpone, true);
     assert.equal(shouldPostponeWatchLiveness("kine1:2379", mockFaultState({ active: { kine1: ["partition"] } })).postpone, true);
+    assert.equal(shouldPostponeWatchLiveness("kine1:2379", mockFaultState({ active: { kine1: ["dns_fault"] } })).postpone, true);
     assert.equal(shouldPostponeWatchLiveness("kine1:2379", mockFaultState({ active: { db: ["disk_slow"] } })).postpone, true);
   });
 
