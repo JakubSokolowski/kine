@@ -73,11 +73,16 @@ type KeyValue struct {
 	Lease          int64
 }
 
+type ProgressRequester interface {
+	RequestProgress(ctx context.Context)
+}
+
 type Event struct {
-	Delete bool
-	Create bool
-	KV     *KeyValue
-	PrevKV *KeyValue
+	Delete   bool
+	Create   bool
+	Progress bool
+	KV       *KeyValue
+	PrevKV   *KeyValue
 }
 
 type WatchResult struct {

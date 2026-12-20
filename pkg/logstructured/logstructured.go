@@ -25,6 +25,7 @@ type Log interface {
 	Count(ctx context.Context, prefix, startKey string, revision int64) (int64, int64, error)
 	After(ctx context.Context, prefix string, revision, limit int64) (int64, []*server.Event, error)
 	Watch(ctx context.Context, prefix string) <-chan []*server.Event
+	RequestProgress(ctx context.Context)
 	Append(ctx context.Context, event *server.Event) (int64, error)
 	DbSize(ctx context.Context) (int64, error)
 	Compact(ctx context.Context, revision int64) (int64, error)
@@ -62,7 +63,7 @@ func (l *LogStructured) Start(ctx context.Context) error {
 
 func (l *LogStructured) Get(ctx context.Context, key, rangeEnd string, limit, revision int64, keysOnly bool) (revRet int64, kvRet *server.KeyValue, errRet error) {
 	defer func() {
-		l.adjustRevision(ctx, &revRet)
+		l.adjustRevision(ctx, &revRet, &errRet)
 		logrus.Tracef("GET %s, rev=%d => rev=%d, kv=%v, err=%v", key, revision, revRet, kvRet != nil, errRet)
 	}()
 
@@ -84,19 +85,27 @@ func (l *LogStructured) get(ctx context.Context, key, rangeEnd string, limit, re
 	return rev, events[0], nil
 }
 
-func (l *LogStructured) adjustRevision(ctx context.Context, rev *int64) {
+func (l *LogStructured) adjustRevision(ctx context.Context, rev *int64, errRet *error) {
 	if *rev != 0 {
 		return
 	}
-
-	if newRev, err := l.log.CurrentRevision(ctx); err == nil {
-		*rev = newRev
+	if errRet != nil && *errRet != nil && !errors.Is(*errRet, server.ErrKeyExists) {
+		return
 	}
+
+	newRev, err := l.log.CurrentRevision(ctx)
+	if err != nil {
+		if errRet != nil {
+			*errRet = err
+		}
+		return
+	}
+	*rev = newRev
 }
 
 func (l *LogStructured) Create(ctx context.Context, key string, value []byte, lease int64) (revRet int64, errRet error) {
 	defer func() {
-		l.adjustRevision(ctx, &revRet)
+		l.adjustRevision(ctx, &revRet, &errRet)
 		logrus.Tracef("CREATE %s, size=%d, lease=%d => rev=%d, err=%v", key, len(value), lease, revRet, errRet)
 	}()
 
@@ -128,7 +137,7 @@ func (l *LogStructured) Create(ctx context.Context, key string, value []byte, le
 
 func (l *LogStructured) Delete(ctx context.Context, key string, revision int64) (revRet int64, kvRet *server.KeyValue, deletedRet bool, errRet error) {
 	defer func() {
-		l.adjustRevision(ctx, &revRet)
+		l.adjustRevision(ctx, &revRet, &errRet)
 		logrus.Tracef("DELETE %s, rev=%d => rev=%d, kv=%v, deleted=%v, err=%v", key, revision, revRet, kvRet != nil, deletedRet, errRet)
 	}()
 
@@ -241,7 +250,7 @@ func (l *LogStructured) Count(ctx context.Context, prefix, startKey string, revi
 
 func (l *LogStructured) Update(ctx context.Context, key string, value []byte, revision, lease int64) (revRet int64, kvRet *server.KeyValue, updateRet bool, errRet error) {
 	defer func() {
-		l.adjustRevision(ctx, &revRet)
+		l.adjustRevision(ctx, &revRet, &errRet)
 		kvRev := int64(0)
 		if kvRet != nil {
 			kvRev = kvRet.ModRevision
@@ -457,17 +466,29 @@ func (l *LogStructured) Watch(ctx context.Context, prefix string, revision int64
 
 	go func() {
 		lastRevision := revision
+		lastEventRev := int64(0)
 		if len(kvs) > 0 {
-			lastRevision = rev
-		}
-
-		if len(kvs) > 0 {
+			lastEventRev = kvs[len(kvs)-1].KV.ModRevision
+			if lastEventRev > lastRevision {
+				lastRevision = lastEventRev
+			}
 			result <- kvs
 		}
 
 		// always ensure we fully read the channel
 		for i := range readChan {
-			result <- filter(i, lastRevision)
+			filtered := filterWatchEvents(i, lastRevision, lastEventRev)
+			if len(filtered) > 0 {
+				for _, ev := range filtered {
+					if !ev.Progress && ev.KV != nil && ev.KV.ModRevision > lastEventRev {
+						lastEventRev = ev.KV.ModRevision
+						if lastEventRev > lastRevision {
+							lastRevision = lastEventRev
+						}
+					}
+				}
+				result <- filtered
+			}
 		}
 		close(result)
 		cancel()
@@ -476,12 +497,27 @@ func (l *LogStructured) Watch(ctx context.Context, prefix string, revision int64
 	return wr
 }
 
-func filter(events []*server.Event, rev int64) []*server.Event {
-	for len(events) > 0 && events[0].KV.ModRevision <= rev {
-		events = events[1:]
-	}
+func (l *LogStructured) RequestProgress(ctx context.Context) {
+	l.log.RequestProgress(ctx)
+}
 
-	return events
+func filterWatchEvents(events []*server.Event, minEventRev, minProgressRev int64) []*server.Event {
+	var out []*server.Event
+	for _, ev := range events {
+		if ev == nil || ev.KV == nil {
+			continue
+		}
+		if ev.Progress {
+			if ev.KV.ModRevision > 0 && ev.KV.ModRevision >= minProgressRev {
+				out = append(out, ev)
+			}
+			continue
+		}
+		if ev.KV.ModRevision > minEventRev {
+			out = append(out, ev)
+		}
+	}
+	return out
 }
 
 func (l *LogStructured) DbSize(ctx context.Context) (int64, error) {

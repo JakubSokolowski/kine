@@ -23,6 +23,7 @@ type SQLLog struct {
 	broadcaster           broadcaster.Broadcaster
 	ctx                   context.Context
 	notify                chan int64
+	progressReq           chan struct{}
 	currentRev            int64
 	compactInterval       time.Duration
 	compactIntervalJitter int
@@ -36,6 +37,7 @@ func New(d server.Dialect, compactInterval time.Duration, compactIntervalJitter 
 	l := &SQLLog{
 		d:                     d,
 		notify:                make(chan int64, 1024),
+		progressReq:           make(chan struct{}, 1),
 		compactInterval:       compactInterval,
 		compactIntervalJitter: compactIntervalJitter,
 		compactTimeout:        compactTimeout,
@@ -444,12 +446,19 @@ func (s *SQLLog) Watch(ctx context.Context, prefix string) <-chan []*server.Even
 	return res
 }
 
+func (s *SQLLog) RequestProgress(ctx context.Context) {
+	select {
+	case s.progressReq <- struct{}{}:
+	default:
+	}
+}
+
 func filter(events interface{}, checkPrefix bool, prefix string) ([]*server.Event, bool) {
 	eventList := events.([]*server.Event)
 	filteredEventList := make([]*server.Event, 0, len(eventList))
 
 	for _, event := range eventList {
-		if (checkPrefix && strings.HasPrefix(event.KV.Key, prefix)) || event.KV.Key == prefix {
+		if event.Progress || (checkPrefix && strings.HasPrefix(event.KV.Key, prefix)) || event.KV.Key == prefix {
 			filteredEventList = append(filteredEventList, event)
 		}
 	}
@@ -497,6 +506,7 @@ func (s *SQLLog) poll(result chan interface{}, pollStart int64) {
 	defer close(result)
 
 	for {
+		wantProgress := false
 		if waitForMore {
 			select {
 			case <-s.ctx.Done():
@@ -505,7 +515,15 @@ func (s *SQLLog) poll(result chan interface{}, pollStart int64) {
 				if check <= s.currentRev {
 					continue
 				}
+			case <-s.progressReq:
+				wantProgress = true
 			case <-wait.C:
+			}
+		} else {
+			select {
+			case <-s.progressReq:
+				wantProgress = true
+			default:
 			}
 		}
 		waitForMore = true
@@ -527,6 +545,12 @@ func (s *SQLLog) poll(result chan interface{}, pollStart int64) {
 		logrus.Tracef("POLL AFTER %d, limit=%d, events=%d", s.currentRev, s.pollBatchSize, len(events))
 
 		if len(events) == 0 {
+			if wantProgress && s.currentRev > 0 {
+				result <- []*server.Event{{
+					Progress: true,
+					KV:       &server.KeyValue{ModRevision: s.currentRev},
+				}}
+			}
 			continue
 		}
 
@@ -600,6 +624,12 @@ func (s *SQLLog) poll(result chan interface{}, pollStart int64) {
 			if len(sequential) > 0 {
 				result <- sequential
 			}
+		}
+		if wantProgress && s.currentRev > 0 {
+			result <- []*server.Event{{
+				Progress: true,
+				KV:       &server.KeyValue{ModRevision: s.currentRev},
+			}}
 		}
 	}
 }

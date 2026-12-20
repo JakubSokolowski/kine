@@ -31,10 +31,9 @@ func (s *KVServerBridge) getProgressReportInterval() time.Duration {
 
 func (s *KVServerBridge) Watch(ws etcdserverpb.Watch_WatchServer) error {
 	w := watcher{
-		server:   ws,
-		backend:  s.limited.backend,
-		watches:  map[int64]func(){},
-		progress: map[int64]chan<- int64{},
+		server:  ws,
+		backend: s.limited.backend,
+		watches: map[int64]func(){},
 	}
 	defer w.Close()
 
@@ -67,16 +66,34 @@ func (s *KVServerBridge) Watch(ws etcdserverpb.Watch_WatchServer) error {
 type watcher struct {
 	sync.RWMutex
 
-	wg       sync.WaitGroup
-	backend  Backend
-	server   etcdserverpb.Watch_WatchServer
-	watches  map[int64]func()
-	progress map[int64]chan<- int64
+	sendMu  sync.Mutex
+	wg      sync.WaitGroup
+	backend Backend
+	server  etcdserverpb.Watch_WatchServer
+	watches map[int64]func()
+}
+
+func (w *watcher) send(resp *etcdserverpb.WatchResponse) error {
+	w.sendMu.Lock()
+	defer w.sendMu.Unlock()
+	return w.server.Send(resp)
 }
 
 func (w *watcher) Start(ctx context.Context, r *etcdserverpb.WatchCreateRequest) {
 	if r.WatchId != clientv3.AutoWatchID {
 		logrus.Warnf("WATCH START id=%d ignoring request with client-provided id", r.WatchId)
+		return
+	}
+
+	if r.StartRevision < 0 {
+		id := atomic.AddInt64(&watchID, 1)
+		_ = w.send(&etcdserverpb.WatchResponse{
+			Header:       &etcdserverpb.ResponseHeader{},
+			Created:      true,
+			Canceled:     true,
+			CancelReason: "etcdserver: mvcc: required revision is negative",
+			WatchId:      id,
+		})
 		return
 	}
 
@@ -91,23 +108,18 @@ func (w *watcher) Start(ctx context.Context, r *etcdserverpb.WatchCreateRequest)
 
 	key := string(r.Key)
 	startRevision := r.StartRevision
+	progressNotify := r.ProgressNotify
 
 	// redirect apiserver watches to the substitute compact revision key
 	if key == compactRevKey {
 		key = compactRevAPI
 	}
 
-	var progressCh chan int64
-	if r.ProgressNotify {
-		progressCh = make(chan int64)
-		w.progress[id] = progressCh
-	}
-
-	logrus.Tracef("WATCH START id=%d, key=%s, revision=%d, progressNotify=%v, watchCount=%d", id, key, startRevision, r.ProgressNotify, len(w.watches))
+	logrus.Tracef("WATCH START id=%d, key=%s, revision=%d, progressNotify=%v, watchCount=%d", id, key, startRevision, progressNotify, len(w.watches))
 
 	go func() {
 		defer w.wg.Done()
-		if err := w.server.Send(&etcdserverpb.WatchResponse{
+		if err := w.send(&etcdserverpb.WatchResponse{
 			Header:  &etcdserverpb.ResponseHeader{},
 			Created: true,
 			WatchId: id,
@@ -119,7 +131,7 @@ func (w *watcher) Start(ctx context.Context, r *etcdserverpb.WatchCreateRequest)
 		wr := w.backend.Watch(ctx, key, startRevision)
 
 		// If the watch result has a non-zero CompactRevision, then the watch request failed due to
-		// the requested start revision having been compacted.  Pass the current and and compact
+		// the requested start revision having been compacted. Pass the current and compact
 		// revision to the client via the cancel response, along with the correct error message.
 		if wr.CompactRevision != 0 {
 			w.Cancel(id, wr.CurrentRevision, wr.CompactRevision, ErrCompacted)
@@ -127,57 +139,123 @@ func (w *watcher) Start(ctx context.Context, r *etcdserverpb.WatchCreateRequest)
 		}
 
 		trace := logrus.IsLevelEnabled(logrus.TraceLevel)
+		var lastSentRev int64
 		outer := true
 		for outer {
 			var reads int
-			var events []*Event
-			var revision int64
+			var batch []*Event
 
-			// Block on initial read from events or progress channel
-			select {
-			case events = <-wr.Events:
-				// got events; read additional queued events from the channel and add to batch
-				reads++
-				inner := true
-				for inner {
-					select {
-					case e, ok := <-wr.Events:
-						reads++
-						events = append(events, e...)
-						if !ok {
-							// channel was closed, break out of both loops
-							inner = false
-							outer = false
-						}
-					default:
+			// Block on initial read from events channel (carries both KV events and in-band
+			// FIFO progress markers so progress notifications never overtake undelivered events).
+			e, ok := <-wr.Events
+			if !ok {
+				break
+			}
+			reads++
+			batch = append(batch, e...)
+			inner := true
+			for inner {
+				select {
+				case next, ok := <-wr.Events:
+					reads++
+					batch = append(batch, next...)
+					if !ok {
 						inner = false
+						outer = false
 					}
+				default:
+					inner = false
 				}
-			case revision = <-progressCh:
-				// have been requested to send progress with no events
 			}
 
-			// get max revision from collected events
-			if len(events) > 0 {
-				revision = events[len(events)-1].KV.ModRevision
+			var realEvents []*Event
+			var pendingProgress int64
+
+			flushEvents := func() bool {
+				if len(realEvents) == 0 {
+					return true
+				}
+				revision := realEvents[len(realEvents)-1].KV.ModRevision
 				if trace {
-					for _, event := range events {
+					for _, event := range realEvents {
 						logrus.Tracef("WATCH READ id=%d, key=%s, revision=%d", id, event.KV.Key, event.KV.ModRevision)
 					}
 				}
+				if revision >= startRevision {
+					resp := &etcdserverpb.WatchResponse{
+						Header:  txnHeader(revision),
+						WatchId: id,
+						Events:  toEvents(realEvents...),
+					}
+					logrus.Tracef("WATCH SEND id=%d, key=%s, revision=%d, events=%d, size=%d, reads=%d", id, key, revision, len(resp.Events), resp.Size(), reads)
+					if err := w.send(resp); err != nil {
+						w.Cancel(id, 0, 0, err)
+						return false
+					}
+					if revision > lastSentRev {
+						lastSentRev = revision
+					}
+				}
+				realEvents = nil
+				return true
 			}
 
-			// send response. note that there are no events if this is a progress response.
-			if revision >= startRevision {
-				wr := &etcdserverpb.WatchResponse{
-					Header:  txnHeader(revision),
+			sendFailed := false
+			for _, ev := range batch {
+				if ev == nil || ev.KV == nil {
+					continue
+				}
+				if ev.Progress {
+					// Flush any preceding real events strictly before recording/emitting progress.
+					if !flushEvents() {
+						sendFailed = true
+						outer = false
+						break
+					}
+					if ev.KV.ModRevision > pendingProgress {
+						pendingProgress = ev.KV.ModRevision
+					}
+					continue
+				}
+				if startRevision > 0 && ev.KV.ModRevision < startRevision {
+					continue
+				}
+				// If a progress marker preceded a real event in the same drained batch,
+				// only emit progress if it is strictly below the new event's revision.
+				if pendingProgress > 0 && progressNotify && pendingProgress >= lastSentRev && pendingProgress < ev.KV.ModRevision {
+					resp := &etcdserverpb.WatchResponse{
+						Header:  txnHeader(pendingProgress),
+						WatchId: id,
+					}
+					if err := w.send(resp); err != nil {
+						w.Cancel(id, 0, 0, err)
+						sendFailed = true
+						outer = false
+						break
+					}
+					lastSentRev = pendingProgress
+				}
+				pendingProgress = 0
+				realEvents = append(realEvents, ev)
+			}
+
+			if sendFailed {
+				break
+			}
+			if !flushEvents() {
+				break
+			}
+			if pendingProgress > 0 && progressNotify && pendingProgress >= lastSentRev {
+				resp := &etcdserverpb.WatchResponse{
+					Header:  txnHeader(pendingProgress),
 					WatchId: id,
-					Events:  toEvents(events...),
 				}
-				logrus.Tracef("WATCH SEND id=%d, key=%s, revision=%d, events=%d, size=%d, reads=%d", id, key, revision, len(wr.Events), wr.Size(), reads)
-				if err := w.server.Send(wr); err != nil {
+				logrus.Tracef("WATCH SEND PROGRESS id=%d, key=%s, revision=%d", id, key, pendingProgress)
+				if err := w.send(resp); err != nil {
 					w.Cancel(id, 0, 0, err)
+					break
 				}
+				lastSentRev = pendingProgress
 			}
 		}
 
@@ -215,15 +293,16 @@ func toEvent(event *Event) *mvccpb.Event {
 
 func (w *watcher) Cancel(watchID, revision, compactRev int64, err error) {
 	w.Lock()
-	if progressCh, ok := w.progress[watchID]; ok {
-		close(progressCh)
-		delete(w.progress, watchID)
-	}
-	if cancel, ok := w.watches[watchID]; ok {
+	cancel, existed := w.watches[watchID]
+	if existed {
 		cancel()
 		delete(w.watches, watchID)
 	}
 	w.Unlock()
+
+	if !existed {
+		return
+	}
 
 	reason := ""
 	if err != nil {
@@ -231,7 +310,7 @@ func (w *watcher) Cancel(watchID, revision, compactRev int64, err error) {
 	}
 	logrus.Tracef("WATCH CANCEL id=%d, reason=%s, compactRev=%d", watchID, reason, compactRev)
 
-	serr := w.server.Send(&etcdserverpb.WatchResponse{
+	serr := w.send(&etcdserverpb.WatchResponse{
 		Header:          txnHeader(revision),
 		Canceled:        true,
 		CancelReason:    reason,
@@ -246,10 +325,6 @@ func (w *watcher) Cancel(watchID, revision, compactRev int64, err error) {
 func (w *watcher) Close() {
 	logrus.Tracef("WATCH SERVER CLOSE")
 	w.Lock()
-	for id, progressCh := range w.progress {
-		close(progressCh)
-		delete(w.progress, id)
-	}
 	for id, cancel := range w.watches {
 		cancel()
 		delete(w.watches, id)
@@ -258,56 +333,20 @@ func (w *watcher) Close() {
 	w.wg.Wait()
 }
 
-// Progress sends a progress report if all watchers are synced.
-// Ref: https://github.com/etcd-io/etcd/blob/v3.5.11/server/mvcc/watchable_store.go#L500-L504
+// Progress requests an in-band progress report from the backend poller so progress
+// notifications never overtake undelivered watch events.
 func (w *watcher) Progress(ctx context.Context) {
-	w.RLock()
-	defer w.RUnlock()
-
 	logrus.Tracef("WATCH REQUEST PROGRESS")
-
-	// All synced watchers will be blocked in the outer loop and able to receive on the progress channel.
-	// If any cannot be sent to, then it is not synced and has pending events to be sent.
-	// Send revision 0, as we don't actually want the watchers to send a progress response if they do receive.
-	for id, progressCh := range w.progress {
-		select {
-		case progressCh <- 0:
-		default:
-			logrus.Tracef("WATCH SEND PROGRESS FAILED NOT SYNCED id=%d ", id)
-			return
-		}
+	if pr, ok := w.backend.(ProgressRequester); ok {
+		pr.RequestProgress(ctx)
 	}
-
-	// If all watchers are synced, send a broadcast progress notification with the latest revision.
-	id := int64(clientv3.InvalidWatchID)
-	rev, err := w.backend.CurrentRevision(ctx)
-	if err != nil {
-		logrus.Errorf("Failed to get current revision for ProgressNotify: %v", err)
-		return
-	}
-
-	logrus.Tracef("WATCH SEND PROGRESS id=%d, revision=%d", id, rev)
-	go w.server.Send(&etcdserverpb.WatchResponse{Header: txnHeader(rev), WatchId: id})
 }
 
-// ProgressIfSynced sends a progress report on any channels that are synced and blocked on the outer loop
+// ProgressIfSynced requests a periodic in-band progress report from the backend poller.
 func (w *watcher) ProgressIfSynced(ctx context.Context) (bool, error) {
 	logrus.Tracef("WATCH PROGRESS TICK")
-	revision, err := w.backend.CurrentRevision(ctx)
-	if err != nil {
-		logrus.Errorf("Failed to get current revision for ProgressNotify: %v", err)
-		return false, nil
-	}
-
-	w.RLock()
-	defer w.RUnlock()
-
-	// Send revision to all synced channels
-	for _, progressCh := range w.progress {
-		select {
-		case progressCh <- revision:
-		default:
-		}
+	if pr, ok := w.backend.(ProgressRequester); ok {
+		pr.RequestProgress(ctx)
 	}
 	return false, nil
 }
