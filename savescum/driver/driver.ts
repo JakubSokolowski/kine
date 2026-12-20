@@ -209,6 +209,7 @@ interface OwnedKey {
   createRev: number;
   staleRev: number;
   hasLease: boolean;
+  pendingCreateValues: Set<string>;
 }
 
 // Clean namespaces without SQL LIKE wildcards (`%`, `_`) so owned-key CAS, durability,
@@ -436,6 +437,7 @@ async function kvWorker(workerId: number): Promise<void> {
         createRev: 0,
         staleRev: 0,
         hasLease: false,
+        pendingCreateValues: new Set<string>(),
       });
     }
   }
@@ -509,6 +511,7 @@ async function kvWorker(workerId: number): Promise<void> {
       const res = await unaryCall<any>(node.kv, "Txn", buildCreateTxn(entry.key, val, leaseId));
       if (!res.ok) {
         await checkRpcError("TxnCreate", node.addr, res.err);
+        entry.pendingCreateValues.add(val);
         entry.state = "uncertain";
         continue;
       }
@@ -627,6 +630,13 @@ async function kvWorker(workerId: number): Promise<void> {
               modRev: toNum(kvs[0].mod_revision),
               expectedModRev: entry.modRev,
             });
+          } else if (entry.state === "absent" && entry.pendingCreateValues.has(gotVal)) {
+            // Delayed in-flight create from an earlier timed-out RPC committed after an intermediate empty read.
+            entry.pendingCreateValues.delete(gotVal);
+            entry.state = "present";
+            entry.value = gotVal;
+            entry.modRev = toNum(kvs[0].mod_revision);
+            entry.createRev = toNum(kvs[0].create_revision);
           } else if (entry.state === "absent" || entry.state === "deleted") {
             sdk.always("deleted_or_absent_key_not_resurrected", false, {
               key: entry.key,
@@ -741,6 +751,7 @@ async function kvWorker(workerId: number): Promise<void> {
         entry.state = "deleted";
         entry.value = "";
         entry.hasLease = false;
+        entry.pendingCreateValues.clear();
         sdk.reachable("delete_succeeded");
       } else {
         if (wasDeleted && useCas) {
