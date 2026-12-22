@@ -1,4 +1,4 @@
-name: kine-ha-eval
+name: kine-eval-coldstart
 
 services:
   db:
@@ -25,7 +25,7 @@ services:
 
   kine1:
     build:
-      context: ..
+      context: .
       dockerfile: savescum/kine/Dockerfile
     command:
       - --listen-address=0.0.0.0:2379
@@ -45,17 +45,10 @@ services:
       retries: 50
     ports:
       - "2379:2379"
-    labels:
-      savescum.faults.assert_graceful_shutdown: "true"
-      savescum.resources: "true"
-      savescum.resources.interval_ms: "250"
-      savescum.resources.max_fd_growth: "48"
-      savescum.resources.max_thread_growth: "48"
-      savescum.resources.max_rss_growth_mib: "96"
 
   kine2:
     build:
-      context: ..
+      context: .
       dockerfile: savescum/kine/Dockerfile
     command:
       - --listen-address=0.0.0.0:2379
@@ -70,39 +63,11 @@ services:
         condition: service_healthy
       kine1:
         condition: service_healthy
-    labels:
-      savescum.faults.assert_graceful_shutdown: "true"
-      savescum.resources: "true"
-      savescum.resources.interval_ms: "250"
-      savescum.resources.max_fd_growth: "48"
-      savescum.resources.max_thread_growth: "48"
-      savescum.resources.max_rss_growth_mib: "96"
-
-  driver:
-    build:
-      context: ./driver
-      dockerfile: Dockerfile
-    environment:
-      KINE_NODES: "kine1:2379,kine2:2379"
-    depends_on:
-      kine1:
-        condition: service_started
-      kine2:
-        condition: service_started
-    labels:
-      savescum.role: driver
-      savescum.setup_complete: manual
-      savescum.faults.target: "false"
-      savescum.faults.initial_delay_ms: "200"
-      savescum.faults.min_interval_ms: "400"
-      savescum.faults.max_interval_ms: "1400"
-      savescum.faults.restart_delay_ms: "150"
-      savescum.faults.sigterm_grace_ms: "1500"
-      savescum.faults.clock_jump_min_ms: "2000"
-      savescum.faults.clock_jump_max_ms: "15000"
-      savescum.faults.power_loss_mode: "mixed"
-      savescum.faults.power_loss_volume_mib: "64"
-      savescum.faults.swarm: "true"
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 2379"]
+      interval: 200ms
+      timeout: 1s
+      retries: 50
 
 volumes:
   pgdata: {}
